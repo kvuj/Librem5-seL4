@@ -3,6 +3,22 @@
 A very small OS for the Librem 5: the seL4 kernel, and drivers and a touch GUI in
 Rust with no external crates. Status and next steps are in [PLAN.md](PLAN.md).
 
+<p>
+  <img src="pictures/lock.png" width="200" alt="Lock screen with the time">
+  <img src="pictures/home.png" width="200" alt="Home screen with ten apps">
+  <img src="pictures/maps.png" width="200" alt="Map of the area around Bonn">
+  <img src="pictures/note.png" width="200" alt="Writing a note on the screen's keyboard">
+</p>
+
+<p>
+  <img src="pictures/calendar.png" width="200" alt="Calendar with a marked day">
+  <img src="pictures/network.png" width="200" alt="Details of the Wi-Fi connection">
+  <img src="pictures/settings.png" width="200" alt="Settings in the light theme">
+  <img src="pictures/themes.png" width="200" alt="The five color themes">
+</p>
+
+The pictures were taken in QEMU. Map data © OpenStreetMap contributors.
+
 ## Build the image
     ./make-image.sh          # writes build/librem5-sel4.img, for an SD card or the phone's storage
 
