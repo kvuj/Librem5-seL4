@@ -1,0 +1,271 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The phone. Each driver sees only the devices it is given here.
+     Devices are mapped at their physical address. -->
+<system>
+    <memory_region name="fb" size="0x400000" page_size="0x200000" phys_addr="0x90000000" />
+    <!-- More pictures of the screen's size, for the lock screen. -->
+    <memory_region name="pictures" size="0x1000000" page_size="0x200000" />
+    <memory_region name="touch_ring" size="0x1000" phys_addr="0x91000000" />
+    <memory_region name="wifi" size="0x1000" phys_addr="0x91001000" />
+    <memory_region name="battery" size="0x1000" phys_addr="0x91002000" />
+    <memory_region name="gpio1" size="0x1000" phys_addr="0x30200000" />
+    <memory_region name="gpio2" size="0x1000" phys_addr="0x30210000" />
+    <memory_region name="gpio3" size="0x1000" phys_addr="0x30220000" />
+    <memory_region name="gpio4" size="0x1000" phys_addr="0x30230000" />
+    <memory_region name="gpio5" size="0x1000" phys_addr="0x30240000" />
+    <memory_region name="lcdif" size="0x1000" phys_addr="0x30320000" />
+    <memory_region name="iomuxc" size="0x1000" phys_addr="0x30330000" />
+    <memory_region name="gpr" size="0x1000" phys_addr="0x30340000" />
+    <memory_region name="ocotp" size="0x1000" phys_addr="0x30350000" />
+    <memory_region name="anatop" size="0x1000" phys_addr="0x30360000" />
+    <memory_region name="ccm" size="0x10000" phys_addr="0x30380000" />
+    <memory_region name="src" size="0x1000" phys_addr="0x30390000" />
+    <memory_region name="dsi" size="0x1000" phys_addr="0x30a00000" />
+    <memory_region name="i2c3" size="0x1000" phys_addr="0x30a40000" />
+    <!-- The clock chip's bus, and the timer that ticks every second. -->
+    <memory_region name="i2c1" size="0x1000" phys_addr="0x30a20000" />
+    <memory_region name="gpt1" size="0x1000" phys_addr="0x302d0000" />
+    <!-- The power button. -->
+    <memory_region name="snvs" size="0x1000" phys_addr="0x30370000" />
+    <!-- Battery and charger. -->
+    <memory_region name="i2c4" size="0x1000" phys_addr="0x30a50000" />
+    <!-- 1 is the main storage, 2 the Wi-Fi card. ecspi1 is the flash chip with the Wi-Fi firmware. -->
+    <memory_region name="usdhc1" size="0x1000" phys_addr="0x30b40000" />
+    <memory_region name="usdhc2" size="0x1000" phys_addr="0x30b50000" />
+    <memory_region name="ecspi1" size="0x1000" phys_addr="0x30820000" />
+
+    <!-- USB debugging: what all programs print, the USB-C controller, and memory for its transfers. -->
+    <memory_region name="log" size="0x9000" phys_addr="0x91080000" />
+    <memory_region name="usb" size="0x10000" phys_addr="0x38100000" />
+    <memory_region name="usb_phy" size="0x1000" phys_addr="0x381f0000" />
+    <memory_region name="usb_dma" size="0x1000" phys_addr="0x91090000" />
+
+    <!-- A new system on its way from USB debugging to the storage. -->
+    <memory_region name="update" size="0x1000000" page_size="0x200000" phys_addr="0x94000000" />
+
+    <memory_region name="store" size="0x60000" phys_addr="0x91010000" />
+    <memory_region name="files" size="0x600000" page_size="0x200000" />
+    <memory_region name="ram_disk" size="0x400000" page_size="0x200000" />
+    <memory_region name="unpack" size="0x200000" page_size="0x200000" />
+
+    <!-- Maps: packets from and to the Wi-Fi program; what the GUI wants; two pictures that are larger than
+         the screen; and memory for tiles. -->
+    <memory_region name="packets" size="0x40000" />
+    <memory_region name="maps" size="0x2000" />
+    <memory_region name="map_pictures" size="0x1000000" page_size="0x200000" />
+    <memory_region name="map_memory" size="0x3000000" page_size="0x200000" />
+
+    <!-- smc: it asks the firmware to switch on the display's power domain.
+         The display must stay the highest: the others start after its init. -->
+    <protection_domain name="display" priority="30" stack_size="0x4000" smc="true">
+        <program_image path="display" />
+        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="gpio1" vaddr="0x30200000" perms="rw" cached="false" />
+        <map mr="gpio3" vaddr="0x30220000" perms="rw" cached="false" />
+        <map mr="gpio5" vaddr="0x30240000" perms="rw" cached="false" />
+        <map mr="lcdif" vaddr="0x30320000" perms="rw" cached="false" />
+        <map mr="iomuxc" vaddr="0x30330000" perms="rw" cached="false" />
+        <map mr="gpr" vaddr="0x30340000" perms="rw" cached="false" />
+        <map mr="ocotp" vaddr="0x30350000" perms="rw" cached="false" />
+        <map mr="anatop" vaddr="0x30360000" perms="rw" cached="false" />
+        <map mr="ccm" vaddr="0x30380000" perms="rw" cached="false" />
+        <map mr="src" vaddr="0x30390000" perms="rw" cached="false" />
+        <map mr="dsi" vaddr="0x30a00000" perms="rw" cached="false" />
+        <map mr="i2c3" vaddr="0x30a40000" perms="rw" cached="false" />
+    </protection_domain>
+
+    <!-- Above the programs that work for a long time, so that it answers the computer in time.
+         smc: the power domain of USB-C, and the restart after an update. -->
+    <protection_domain name="usb" priority="25" stack_size="0x4000" smc="true">
+        <program_image path="usb" />
+        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="ccm" vaddr="0x30380000" perms="rw" cached="false" />
+        <map mr="usb" vaddr="0x38100000" perms="rw" cached="false" />
+        <map mr="usb_phy" vaddr="0x381f0000" perms="rw" cached="false" />
+        <map mr="usb_dma" vaddr="0x91090000" perms="rw" cached="false" />
+        <map mr="update" vaddr="0x94000000" perms="rw" />
+        <irq irq="72" id="0" />
+    </protection_domain>
+
+    <protection_domain name="touch" priority="20" stack_size="0x4000">
+        <program_image path="touch" />
+        <map mr="gpio5" vaddr="0x30240000" perms="rw" cached="false" />
+        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="ocotp" vaddr="0x30350000" perms="rw" cached="false" />
+        <map mr="gpio1" vaddr="0x30200000" perms="rw" cached="false" />
+        <map mr="iomuxc" vaddr="0x30330000" perms="rw" cached="false" />
+        <map mr="i2c3" vaddr="0x30a40000" perms="rw" cached="false" />
+        <map mr="touch_ring" vaddr="0x91000000" perms="rw" />
+        <irq irq="97" id="1" />
+    </protection_domain>
+
+    <!-- The only program that can reach the main storage. -->
+    <protection_domain name="storage" priority="15" stack_size="0x40000">
+        <program_image path="storage" />
+        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="iomuxc" vaddr="0x30330000" perms="rw" cached="false" />
+        <map mr="ccm" vaddr="0x30380000" perms="rw" cached="false" />
+        <map mr="usdhc1" vaddr="0x30b40000" perms="rw" cached="false" />
+        <map mr="ram_disk" vaddr="0xa0000000" perms="rw" />
+        <map mr="update" vaddr="0x94000000" perms="rw" />
+        <map mr="store" vaddr="0x91010000" perms="rw" />
+        <map mr="files" vaddr="0xa2000000" perms="rw" />
+    </protection_domain>
+
+    <protection_domain name="clock" priority="12" stack_size="0x4000">
+        <program_image path="clock" />
+        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="iomuxc" vaddr="0x30330000" perms="rw" cached="false" />
+        <map mr="ccm" vaddr="0x30380000" perms="rw" cached="false" />
+        <map mr="i2c1" vaddr="0x30a20000" perms="rw" cached="false" />
+        <map mr="gpio5" vaddr="0x30240000" perms="rw" cached="false" />
+        <map mr="gpt1" vaddr="0x302d0000" perms="rw" cached="false" />
+        <irq irq="87" id="1" />
+    </protection_domain>
+
+    <!-- smc: switch off and restart. -->
+    <protection_domain name="button" priority="14" stack_size="0x4000" smc="true">
+        <program_image path="button" />
+        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="ccm" vaddr="0x30380000" perms="rw" cached="false" />
+        <map mr="snvs" vaddr="0x30370000" perms="rw" cached="false" />
+        <irq irq="36" id="1" />
+    </protection_domain>
+
+    <protection_domain name="gui" priority="10" stack_size="0x40000">
+        <program_image path="gui" />
+        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="fb" vaddr="0x90000000" perms="rw" />
+        <map mr="touch_ring" vaddr="0x91000000" perms="rw" />
+        <map mr="store" vaddr="0x91010000" perms="rw" />
+        <map mr="files" vaddr="0xa2000000" perms="r" />
+        <map mr="wifi" vaddr="0x91001000" perms="rw" />
+        <map mr="battery" vaddr="0x91002000" perms="rw" />
+        <map mr="pictures" vaddr="0xa0000000" perms="rw" />
+        <map mr="maps" vaddr="0x91500000" perms="rw" />
+        <map mr="map_pictures" vaddr="0xa4000000" perms="r" />
+    </protection_domain>
+
+    <protection_domain name="power" priority="8" stack_size="0x4000">
+        <program_image path="power" />
+        <map mr="battery" vaddr="0x91002000" perms="rw" />
+        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="ocotp" vaddr="0x30350000" perms="rw" cached="false" />
+        <map mr="iomuxc" vaddr="0x30330000" perms="rw" cached="false" />
+        <map mr="ccm" vaddr="0x30380000" perms="rw" cached="false" />
+        <map mr="i2c4" vaddr="0x30a50000" perms="rw" cached="false" />
+    </protection_domain>
+
+    <!-- The lowest, so that waiting for the card never slows down anything else. -->
+    <protection_domain name="wifi" priority="5" stack_size="0x10000">
+        <program_image path="wifi" />
+        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="wifi" vaddr="0x91001000" perms="rw" />
+        <map mr="packets" vaddr="0x91400000" perms="rw" />
+        <map mr="gpio2" vaddr="0x30210000" perms="rw" cached="false" />
+        <map mr="gpio3" vaddr="0x30220000" perms="rw" cached="false" />
+        <map mr="gpio4" vaddr="0x30230000" perms="rw" cached="false" />
+        <map mr="iomuxc" vaddr="0x30330000" perms="rw" cached="false" />
+        <map mr="ccm" vaddr="0x30380000" perms="rw" cached="false" />
+        <map mr="usdhc2" vaddr="0x30b50000" perms="rw" cached="false" />
+        <map mr="ecspi1" vaddr="0x30820000" perms="rw" cached="false" />
+        <map mr="gpio5" vaddr="0x30240000" perms="rw" cached="false" />
+        <map mr="unpack" vaddr="0xa0000000" perms="rw" />
+    </protection_domain>
+
+    <!-- What comes from the internet ends here: no files, no screen, no hardware. -->
+    <protection_domain name="maps" priority="6" stack_size="0x20000">
+        <program_image path="maps" />
+        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="packets" vaddr="0x91400000" perms="rw" />
+        <map mr="maps" vaddr="0x91500000" perms="rw" />
+        <map mr="map_pictures" vaddr="0xa4000000" perms="rw" />
+        <map mr="map_memory" vaddr="0xb0000000" perms="rw" />
+    </protection_domain>
+
+    <channel>
+        <end pd="touch" id="0" />
+        <end pd="gui" id="0" pp="true" />
+    </channel>
+    <channel>
+        <end pd="gui" id="1" pp="true" />
+        <end pd="storage" id="0" />
+    </channel>
+    <channel>
+        <end pd="gui" id="2" pp="true" />
+        <end pd="clock" id="0" />
+    </channel>
+    <channel>
+        <end pd="clock" id="2" />
+        <end pd="power" id="0" pp="true" />
+    </channel>
+    <channel>
+        <end pd="gui" id="3" />
+        <end pd="wifi" id="0" />
+    </channel>
+    <!-- 9: there is something new for USB debugging. -->
+    <channel>
+        <end pd="gui" id="9" />
+        <end pd="usb" id="1" />
+    </channel>
+    <channel>
+        <end pd="touch" id="9" />
+        <end pd="usb" id="2" />
+    </channel>
+    <channel>
+        <end pd="storage" id="9" />
+        <end pd="usb" id="3" />
+    </channel>
+    <channel>
+        <end pd="wifi" id="9" />
+        <end pd="usb" id="4" />
+    </channel>
+    <channel>
+        <end pd="display" id="9" />
+        <end pd="usb" id="5" />
+    </channel>
+    <channel>
+        <end pd="clock" id="9" />
+        <end pd="usb" id="6" />
+    </channel>
+    <channel>
+        <end pd="power" id="9" />
+        <end pd="usb" id="7" />
+    </channel>
+    <channel>
+        <end pd="button" id="9" />
+        <end pd="usb" id="8" />
+    </channel>
+    <channel>
+        <end pd="clock" id="4" />
+        <end pd="wifi" id="1" />
+    </channel>
+    <channel>
+        <end pd="clock" id="3" />
+        <end pd="button" id="2" />
+    </channel>
+    <channel>
+        <end pd="button" id="0" />
+        <end pd="gui" id="4" />
+    </channel>
+    <channel>
+        <end pd="gui" id="5" pp="true" />
+        <end pd="button" id="3" />
+    </channel>
+    <channel>
+        <end pd="gui" id="6" pp="true" />
+        <end pd="display" id="0" />
+    </channel>
+    <channel>
+        <end pd="gui" id="7" />
+        <end pd="maps" id="0" />
+    </channel>
+    <channel>
+        <end pd="wifi" id="2" />
+        <end pd="maps" id="1" />
+    </channel>
+    <channel>
+        <end pd="maps" id="9" />
+        <end pd="usb" id="9" />
+    </channel>
+</system>

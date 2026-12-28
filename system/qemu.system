@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Test system for QEMU: the real GUI with stand-ins for display and touch. -->
+<system>
+    <memory_region name="fb" size="0x400000" page_size="0x200000" phys_addr="0x90000000" />
+    <!-- More pictures of the screen's size, for the lock screen. -->
+    <memory_region name="pictures" size="0x1000000" page_size="0x200000" />
+    <memory_region name="touch_ring" size="0x1000" phys_addr="0x91000000" />
+    <memory_region name="wifi" size="0x1000" phys_addr="0x91001000" />
+    <memory_region name="battery" size="0x1000" phys_addr="0x91002000" />
+    <memory_region name="log" size="0x9000" phys_addr="0x91080000" />
+    <memory_region name="display_dma" size="0x1000" phys_addr="0x91100000" />
+    <memory_region name="touch_dma" size="0x1000" phys_addr="0x91200000" />
+    <memory_region name="store" size="0x60000" phys_addr="0x91010000" />
+    <memory_region name="files" size="0x600000" page_size="0x200000" />
+    <memory_region name="disk_dma" size="0x11000" phys_addr="0x91300000" />
+    <memory_region name="net_dma" size="0x20000" phys_addr="0x91500000" />
+    <memory_region name="fw_cfg" size="0x1000" phys_addr="0x09020000" />
+    <memory_region name="rtc" size="0x1000" phys_addr="0x09010000" />
+    <memory_region name="virtio" size="0x1000" phys_addr="0x0a003000" />
+
+    <!-- Maps: packets from and to the Wi-Fi program; what the GUI wants; two pictures that are larger than
+         the screen; and memory for tiles. -->
+    <memory_region name="packets" size="0x40000" />
+    <memory_region name="maps" size="0x2000" />
+    <memory_region name="map_pictures" size="0x1000000" page_size="0x200000" />
+    <memory_region name="map_memory" size="0x3000000" page_size="0x200000" />
+
+    <protection_domain name="display" priority="30" stack_size="0x4000">
+        <program_image path="qemu_display" />
+        <map mr="fw_cfg" vaddr="0x09020000" perms="rw" cached="false" />
+        <map mr="display_dma" vaddr="0x91100000" perms="rw" />
+    </protection_domain>
+
+    <protection_domain name="touch" priority="20" stack_size="0x4000" smc="true">
+        <program_image path="qemu_touch" />
+        <map mr="virtio" vaddr="0x0a003000" perms="rw" cached="false" />
+        <map mr="touch_dma" vaddr="0x91200000" perms="rw" />
+        <map mr="touch_ring" vaddr="0x91000000" perms="rw" />
+        <irq irq="79" id="1" trigger="edge" />
+    </protection_domain>
+
+    <protection_domain name="storage" priority="15" stack_size="0x40000">
+        <program_image path="qemu_storage" />
+        <map mr="virtio" vaddr="0x0a003000" perms="rw" cached="false" />
+        <map mr="disk_dma" vaddr="0x91300000" perms="rw" />
+        <map mr="store" vaddr="0x91010000" perms="rw" />
+        <map mr="files" vaddr="0xa2000000" perms="rw" />
+    </protection_domain>
+
+    <protection_domain name="clock" priority="12" stack_size="0x4000">
+        <program_image path="qemu_clock" />
+        <map mr="battery" vaddr="0x91002000" perms="rw" />
+        <map mr="rtc" vaddr="0x09010000" perms="rw" cached="false" />
+        <irq irq="34" id="1" />
+    </protection_domain>
+
+    <protection_domain name="gui" priority="10" stack_size="0x40000">
+        <program_image path="gui" />
+        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="fb" vaddr="0x90000000" perms="rw" />
+        <map mr="touch_ring" vaddr="0x91000000" perms="rw" />
+        <map mr="store" vaddr="0x91010000" perms="rw" />
+        <map mr="files" vaddr="0xa2000000" perms="r" />
+        <map mr="wifi" vaddr="0x91001000" perms="rw" />
+        <map mr="battery" vaddr="0x91002000" perms="rw" />
+        <map mr="pictures" vaddr="0xa0000000" perms="rw" />
+        <map mr="maps" vaddr="0x91500000" perms="rw" />
+        <map mr="map_pictures" vaddr="0xa4000000" perms="r" />
+    </protection_domain>
+
+    <protection_domain name="wifi" priority="5" stack_size="0x4000">
+        <program_image path="qemu_wifi" />
+        <map mr="wifi" vaddr="0x91001000" perms="rw" />
+        <map mr="packets" vaddr="0x91400000" perms="rw" />
+        <map mr="virtio" vaddr="0x0a003000" perms="rw" cached="false" />
+        <map mr="net_dma" vaddr="0x91500000" perms="rw" cached="false" />
+    </protection_domain>
+
+    <!-- What comes from the internet ends here: no files, no screen, no hardware. -->
+    <protection_domain name="maps" priority="6" stack_size="0x20000">
+        <program_image path="maps" />
+        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="packets" vaddr="0x91400000" perms="rw" />
+        <map mr="maps" vaddr="0x91500000" perms="rw" />
+        <map mr="map_pictures" vaddr="0xa4000000" perms="rw" />
+        <map mr="map_memory" vaddr="0xb0000000" perms="rw" />
+    </protection_domain>
+
+    <channel>
+        <end pd="touch" id="0" />
+        <end pd="gui" id="0" pp="true" />
+    </channel>
+    <channel>
+        <end pd="touch" id="2" />
+        <end pd="gui" id="4" />
+    </channel>
+    <channel>
+        <end pd="gui" id="1" pp="true" />
+        <end pd="storage" id="0" />
+    </channel>
+    <channel>
+        <end pd="gui" id="2" pp="true" />
+        <end pd="clock" id="0" />
+    </channel>
+    <channel>
+        <end pd="gui" id="3" />
+        <end pd="wifi" id="0" />
+    </channel>
+    <channel>
+        <end pd="gui" id="5" pp="true" />
+        <end pd="touch" id="3" />
+    </channel>
+    <channel>
+        <end pd="gui" id="6" pp="true" />
+        <end pd="display" id="0" />
+    </channel>
+    <channel>
+        <end pd="gui" id="7" />
+        <end pd="maps" id="0" />
+    </channel>
+    <channel>
+        <end pd="wifi" id="2" />
+        <end pd="maps" id="1" />
+    </channel>
+</system>

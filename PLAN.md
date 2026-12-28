@@ -1,0 +1,520 @@
+# Librem 5 seL4 OS: plan and progress
+
+**Resuming? Read this file first**, then "Next step" and "Log" at the bottom.
+
+## Rules (from the owner)
+- seL4 is the kernel. Userspace and drivers are Rust.
+- Very, very simple. Every driver and feature stays very small.
+- **Minimal Rust dependencies: fewer than 10 in total, transitive ones included.**
+  A seL4 crate is allowed if it simplifies the code. Current count: zero.
+- First target: boot to a simple GUI with touch. No GPU acceleration.
+- Sleep, buttons and the rest come after it boots.
+- One script produces the image, for an SD card or the phone's own storage.
+- PureOS may be erased (owner, 2026-12-24). The owner does the flashing.
+- Files: at least 65536 of them, names of at least 64 letters (owner, 2026-12-24). No Unix tree.
+- Apps are developed in QEMU. No downloads of closed firmware or of Purism's U-Boot.
+
+## Design
+| Part | Choice | Why |
+|---|---|---|
+| Kernel | seL4 from the official Microkit SDK 2.4.0, board `imx8mq_evk` | Same SoC, same RAM range (0x40000000, 3 GB), same UART1 as the phone. Nothing to patch. |
+| Runtime | `src/rt.rs`: our own seL4 syscalls and Microkit event loop | Avoids rust-sel4 and its dependency tree |
+| `display` PD | power, clocks, D-PHY, DSI, panel, LCDIF, backlight | Owns the display hardware |
+| `touch` PD | FT5x06 controller on I2C3, interrupt driven | Sends touch points to the GUI |
+| `gui` PD | software drawing into a shared framebuffer | Has no hardware access |
+| Apps | all inside `gui`: `main.rs` what they do, `view.rs` how they look | One program is simplest |
+| `storage` PD | eMMC and the filesystem; answers the GUI, one request at a time | The GUI never sees the disk |
+| `usb` PD | USB debugging: a serial port that sends all texts, and takes updates | Off until the user turns it on |
+| `power` PD | charger limits, battery values | Safe charging does not depend on the GUI |
+| `maps` PD | gets map tiles from the internet and draws them | What comes from the internet ends here: no files, screen or hardware |
+| `button` PD | power button, restart, switch off | Only this one touches its registers |
+| `wifi` PD | Wi-Fi card, WPA2, WPA3, address, time | Lowest priority, can not reach files or screen |
+| `clock` PD | wakes the GUI every second and answers with the time of the clock chip | Reaches only its I2C bus and a timer. In QEMU: `qemu_clock` |
+
+## Boot chain
+**From an SD card:** eMMC U-Boot (already on the phone) -> hold **Vol-** at power on -> USB card reader
+-> `boot.scr` on the FAT partition -> load `loader.img` at 0x41000000 -> `go` -> seL4 -> PDs.
+
+**From the phone's storage** (`flash.sh`): Purism's first stage -> ATF -> `src/bin/boot.rs` -> `loader.img` -> seL4.
+
+- The SoC cannot boot from SD itself: the reader is behind a USB2642 hub, which needs U-Boot.
+- Purism's boot area (eMMC hardware partition boot0, from sector 0x42): first stage with closed memory
+  setup, then at sector 0x300 a FIT container with ATF and U-Boot. `tools/bootarea.py` replaces only
+  U-Boot in it. It works on the owner's own copy of that area, so nothing is downloaded.
+- `boot.rs` starts at 0x40200000 in EL2, maps memory, reads the place, size and CRC32 of `loader.img` from
+  the first block of the disk (`layout` in `src/emmc.rs`), checks it and jumps.
+- `flash.sh` installs only our loader (owner, 2026-12-24). U-Boot still runs from memory while flashing, because
+  it writes the storage. Back to U-Boot: Purism's own flash script.
+- U-Boot looks for its settings at 0x3FE000 of the storage. The image has nothing there.
+- The SD image is a raw disk `.img`, not an ISO 9660 file. U-Boot here reads FAT/ext4.
+
+- Purism's U-Boot (2022.10, `upstream/librem5` at source.puri.sm/Librem5/uboot-imx): Vol- sets
+  `boot_targets` to `usb0 dhcp mmc1 mmc0`, so without a usable card it starts PureOS.
+- Its first stage switches the **green LED on** and buzzes for 50 ms at every start. Green alone
+  therefore says nothing about our system. A crash in U-Boot resets the CPU: second buzz.
+- `boot.cmd` must not use `dcache off`: the seL4 loader turns off caches and MMU itself.
+
+## Hardware facts (from Linux `imx8mq-librem5*.dts*`)
+| Thing | Where |
+|---|---|
+| Panel | 720x1440, 4-lane DSI. r4 (Evergreen): `ys57pss36bh5gq`. r2/r3: `mlaf057we51`. Only vertical blanking and clock differ |
+| LCD 1.8 V enable | GPIO1_5, also powers I2C3 pull-ups |
+| LCD bias enable | GPIO1_20, then TPS65132 on I2C2 @ 0x3e |
+| Panel reset / touch reset | GPIO1_29 / GPIO1_24, both active low |
+| Backlight | LM36922 on I2C3 @ 0x36, enable GPIO3_14 |
+| Touch | FT5x06 family on I2C3 @ 0x38, IRQ GPIO1_27 |
+| Clock | RV-4162 on I2C1 @ 0x68 (like M41T80), its interrupt GPIO1_9 is not used. The power chip is on the same bus @ 0x4b |
+| Battery, charger | MAX17055 @ 0x36 (1.667 milliohms from r4 on, 5 before) and BQ25895 @ 0x6a, both on I2C4 |
+| USB-C controller | TPS65982 on I2C1 @ 0x3f; register 0x3f says what the cable's other end allows. Only read |
+| Power button | SNVS 0x30370000, interrupt 36, clock gate 71. User mode only gets in after bit 31 of register 4 is set (our boot loader does) |
+| Owner's phone | board revision 5 (seen 2026-12-24), so everything for r4 applies |
+| Tick | GPT1 (0x302d0000, interrupt 87) from the 32768 Hz clock |
+| Volume keys | GPIO1_17 (down), GPIO1_16 (up), active low |
+| Status LED | PWM2 blue, PWM4 green, PWM3 red |
+| Console | UART1 0x30860000, 115200 |
+
+## Actions
+- [x] 1. Confirm boot chain and hardware
+- [x] 2. Write this plan
+- [x] 3. Fetch Microkit SDK, Rust target `aarch64-unknown-none`, QEMU
+- [x] 4. Rust runtime with no crates; hello PD boots in QEMU
+- [x] 5. GUI: framebuffer, font, widgets, touch events
+- [x] 6. GUI tested in QEMU with a stand-in display and input
+- [x] 7. i.MX8MQ drivers: GPIO/pinmux, I2C, clocks, power domain
+- [x] 8. i.MX8MQ display: D-PHY, DSI host, panel, LCDIF, backlight
+- [x] 9. Touch driver
+- [x] 10. LED stage codes, so a failed boot can be diagnosed without a serial cable
+- [x] 11. `make-image.sh` -> `build/librem5-sel4.img`
+- [x] 12. **On the phone:** first boot, fix what fails
+- [x] 13. Filesystem (`src/fs.rs`) and storage program: BFS at first, exFAT since action 38
+- [x] 14. Storage on the phone: notes stay after a restart (owner, 2026-12-24)
+- [x] 15. Apps in QEMU: clock, notes, phone (demo, no modem), contacts, calendar
+- [x] 16. Clock on the phone: runs and kept its time (2026-12-24); without the battery not known
+- [x] 17. Files and Disk apps; the keyboard is a part that any app can use (`keyboard.rs`)
+- [x] 18. Settings app: Wi-Fi, date and time, about
+- [x] 19. Wi-Fi: all stages (card, firmware, search, join, address, time) work on the phone (2026-12-24), see Wi-Fi
+- [x] 20. Install on the phone's storage (`flash.sh`) and our boot loader: both work on the phone
+- [x] 21. USB debugging: the texts work on the phone, see USB debugging
+- [x] 22. List Wi-Fi networks in Settings (Wi-Fi stage 3): works on the phone
+- [x] 23. Draw keeps many drawings; Counter removed
+- [x] 24. Disk app: about the filesystem, and a partition editor that is **only a placeholder**
+- [ ] 25. Less heat, see Heat
+- [x] 26. Safe charging, see Charging: the limits are active on the phone (2026-12-24), 0.94 A into the battery at 38 C
+- [ ] 27. Brightness slider in Settings: tested in emulation, not confirmed on the phone
+- [x] 28. Lock screen with swipe and passcode; power button and sleep, see Lock screen: sleeps and wakes on the phone (2026-12-24)
+- [ ] 29. Five color themes (`src/theme.rs`): same as 27
+- [ ] 30. Holding Del erases a field or the passcode; a long note only loses one letter, on purpose. On the phone, but not confirmed yet
+- [ ] 31. Battery in the top bar and in Settings, with charge limit and slow charging. On the phone, but not confirmed yet
+- [ ] 32. LEDs off in sleep. On the phone, but not confirmed yet
+- [ ] 33. Hold the power button for a second: menu with Reboot and Shut down. On the phone, but not confirmed yet
+- [ ] 34. Time from the internet, with a time zone in Date and time. On the phone, but not confirmed yet
+- [ ] 35. Screen, its picture signal and the touch chip off in sleep (part of 25). On the phone, but not confirmed yet
+- [x] 36. WPA3 and PMF, see Wi-Fi: stable on the phone at 5 GHz (2026-12-24). At 2.4 GHz the owner's router ended it after 31 s
+- [x] 37. Update the system over the USB cable from a script (`./update.sh`), see USB debugging: works on the phone (2026-12-24)
+- [x] 38. exFAT instead of BFS: 65551 files, names of 64 letters, see Storage. The phone has made it and reads it (2026-12-24)
+- [ ] 39. Partition screen says what each part is for, with full sizes. On the phone, but not confirmed yet
+- [ ] 40. The charger or the computer is at times not noticed: found (reversed roles) and corrected, see Charging. Not yet on the phone
+- [ ] 41. Networks with WPA2 and WPA3 are joined with WPA3 (owner, 2026-12-24), see Wi-Fi. Not yet on the phone
+- [ ] 42. Maps app: draft, see Maps. Tested in QEMU, also with OpenStreetMap's real tiles. Not yet on the phone
+- [ ] 43. The time stays without Wi-Fi and after sleep (owner lost it, 2026-12-24), see Clock. Not yet on the phone
+
+Later: volume buttons, sleep by itself, deeper sleep, release kernel, real partition editor, use of the free 28.7 GB.
+
+## Heat
+The phone was very hot at idle (owner, 2026-12-24, with the system before the clock driver, Wi-Fi on, on the cable).
+- The programs are not the reason: all wait for events, the kernel then stops the processor (`wfi`), and the emulated phone
+  needs 0.1 % of a processor at idle.
+- Fixed: the Wi-Fi card stayed on after a search. Now it only has power while it searches.
+  But while it is connected it stays on (since the WPA2 step), also in sleep. That will cost battery and some heat; its
+  power saving mode is switched on, how much it helps is not measured.
+- Still a bit hot asleep (owner, 2026-12-24, on the cable with USB debugging). The phone's own text says: it **was** charging, 569
+  to 614 mA with slow charging on, battery 40 C and steady, Wi-Fi off. And in sleep the panel, the touch chip and the picture
+  signal went on, with 60 black pictures a second from memory. **Fixed in the code:** in sleep all three are off (`display.rs`).
+- How much the phone itself uses can not be read on the cable. So with USB debugging on and at least 20 %, `power.rs` lets the
+  battery feed the phone for 8 s every ten minutes and prints "power: the phone itself uses .. mA". Compare awake and asleep.
+  **Awake, on the phone (2026-12-24): 941 to 965 mA, 3.4 to 3.5 W.** That is much. Asleep: not known yet.
+- "display: clocks" on the phone: ffc3fc7e 9204701c f07ea3ff ffffff87 ffffffff 7fffffff: 147 of 191 are on. **That is not the reason:**
+  of those that Linux would switch off, only three small ones are open.
+- **Most likely reason (from the sources, not measured):** the memory ran at full speed, 800 MHz, also in sleep. Now `display.rs`
+  slows it down in sleep through the firmware (`src/memory.rs`), as Linux does at idle. The USB hub and the GPS are switched off for good.
+  Risk: if that firmware call hangs, the phone does not wake. Then hold the power button for ten seconds.
+- **To measure:** Settings > Battery says "Asleep .. mA" after a sleep without a cable, and the USB text "power: the last sleep used .. mA".
+- The modem has no driver; only the cellular switch on the side turns it off. Compare a sleep with the switch on and off.
+- Later: slow memory while awake too. USB debugging itself also keeps the USB part on.
+- Measured on the cable (2026-12-24): battery 43 to 45 C, about 700 mA into it. Without the cable not yet: read the
+  lines "power:" after some minutes unplugged, awake and asleep, before changing more.
+
+## Charging
+- Seen on the phone (2026-12-24): Purism's first stage switches the charger off, and 40 s later the chip went back to its own
+  defaults, because nothing talked to it: up to 2048 mA into the battery, 4.208 V, slowing down only at 120 C. Current from
+  the cable: 1500 mA, whatever that allows.
+- Now `src/bin/power.rs` sets the limits (`src/charger.rs`) and checks them and the temperature every 10 s: 1472 mA, 4.192 V,
+  the charger slows down at 60 C (all PureOS values, rounded down); 512 mA and 4.096 V from 45 C on or below 10 C; off from
+  50 C on, below 1 C, or if a chip does not answer. The temperature steps are ours, after the usual JEITA rules.
+- The chip's own 40 s timer is off, as in PureOS: it would bring the defaults back. If our program stops, the last limits stay.
+- The cable's limit comes from the USB-C controller, over the clock program, which has that bus. No answer: 500 mA. The charger's
+  own detection on the USB data lines stays off, as in PureOS. A new cable is noticed after at most 10 s.
+- The user can stop charging at 80 or 90 % (it goes on 3 % below) and choose at most 512 mA. This only ever lowers the limits above.
+- Percent comes from the MAX17055. After the battery was out it knows nothing, so `power.rs` gives it size and end current again.
+
+- **Charger or computer not noticed: reversed roles (found 2026-12-24, corrected, not yet on the phone).** The phone and a laptop can both
+  give power and be the computer; the USB-C chip decides when they are connected. The last six digits after "Details" in Settings > USB
+  debugging were 41016d: works (41 = 'A'), 01 = connected but we give the power, 6d = plug, we give power (0x20), we are the computer
+  (0x40). When all is well it is 410f0d. So no charging and no USB debugging, until the next connection or restart. The measurement of the
+  phone's own use was not the reason: it was not due when it happened. PureOS leaves that choice to the chip too, which fits what the owner saw there.
+- Now `clock.rs` sets PortInfo to 0 (register 0x28: only charged, only a device; the chip forgets it without power) and, if the
+  roles are reversed, sends `DISC` with one second, which connects again (once per start at most). Source: TI SLVUAN1A. Not in the manual: whether changing PortInfo
+  interrupts a connection that is there. The phone can not power or read USB sticks and keyboards then; we have no driver for that anyway.
+
+## Clock
+- The owner lost the time after sleep and with Wi-Fi off (2026-12-24). **The cause is not proved.** The chip itself kept its time over all 14
+  restarts that we have logs of. Weak in our code: when one reading of the chip failed, there was no time; when a chip held the bus
+  (interrupted while sending), that lasted until the next restart; and the internet's time was only a correction in the settings file.
+- Now the internet's time goes into the chip itself (in UTC; the settings only keep the zone). If the chip does not answer, the processor counts on
+  and the bus is freed with clock pulses (`src/rtc.rs`, `free_i2c1`). The mark "was without power" no longer throws away a time that can be right.
+- If it happens again, the USB text says why: "clock: the chip does not answer", "had stopped", "was .. s wrong", "was lost", "after a dip".
+- Without the battery the chip may lose the time. Then it starts at 24 December 2026, until Wi-Fi or the user sets it.
+
+## Maps
+A draft. Vector tiles (Shortbread, up to zoom 14) from OpenStreetMap, drawn by the processor, no GPU.
+- `maps` PD: gets tiles and places, draws. It reaches no files, no screen, no hardware and no password; it only sees packets, wishes, its two pictures.
+  `wifi` passes its packets on (`src/packets.rs`), only for ports 0x8000 to 0xbfff.
+- Own TLS 1.3 and 1.2 (AES-128-GCM, P-256; Photon only has 1.2). `src/tls.rs`, `src/cert.rs`; `tcp.rs`, `http.rs` (gzip), `map.rs` (tiles and
+  drawing), `places.rs`. Not in it: 1.2 without "extended master secret", and going down from 1.3 to 1.2 because somebody on the way wants it.
+- Whom we trust: Mozilla's list, in `src/roots/mozilla.bin` (48 KB; `mozilla.txt` says who). `tools/roots.py` updates it; a build never downloads
+  anything, so that it stays the same and a change of the list is seen. 111 of 113 roots: RSA, P-256 and P-384 (`src/ecdsa.rs`, `src/sha384.rs`).
+  Left out: one root on P-521 and one with an unusual RSA exponent. A server whose own certificate is on P-384 works only with TLS 1.3.
+  Limits that browsers set for single roots are not in this list.
+- Fast answer to fingers: the GUI moves and scales the last picture at once, which is larger than the screen; the sharp one follows.
+- On the computer a tile picture takes 5 to 22 ms, in QEMU 60 to 750 ms. **On the phone: not measured** ("maps: drawn in .. ms").
+- Address search: Photon, `photon.komoot.io` (owner's decision, 2026-12-24; GNOME Maps uses it too). Free, without a promise that it stays;
+  heavy use is slowed down or refused. At most one question a second, only when the user asks. A server that answers like Nominatim works too:
+  the kind of question depends on the name ("photon.") or on the path after it, the kind of answer is recognized.
+- **Never let several test machines ask Photon.** On 2026-12-24 a trial script by mistake started 18 at once: 6 were answered, 12 got "503", and minutes
+  later the server refused all further connections (probably a block for some time). Trials with the real servers: one machine, one search.
+- OpenStreetMap's tile policy: https://operations.osmfoundation.org/policies/vector/. Its name is on the map, no tiles are fetched ahead, we send
+  our own User-Agent (without a contact address). Open: it asks for a cache of up to seven days; ours is only in memory, until the restart.
+- Missing: swipe that glides on, own position, routes, letters outside Latin (English name, or none), files for offline use.
+- QEMU: the middle mouse button is a second finger. `tests/gui.py` uses its own server and root (`tests/https.py`), never OpenStreetMap's.
+
+## Lock screen
+- `src/bin/gui/lock.rs`. Three more pictures in memory: the app behind, the lock screen and the passcode screen. Swiping copies
+  lines of two of them to the screen. An open note or drawing stays as it was.
+- The passcode is four digits in the Settings file, not encrypted: it keeps curious people out, not someone with tools.
+  Forgotten: `./flash.sh` and "erase files". Deleting Settings in Files also removes it, but only once unlocked.
+- Sleep: backlight and touch chip off, the GUI ignores the clock. Panel and picture signal off too; waking starts them again
+  like at boot (steps 3 to 9 of `display.rs`). The clock still ticks, for the charging checks. No sleep by itself yet.
+- At first the button put the phone to sleep, but it did not wake up. **Fixed, confirmed on the phone (2026-12-24).** Two weak places: the button's program gave up for good if the contact bounced at the wrong moment
+  (`src/press.rs`, shown by `tests/press.rs`), and waking only switched the LEDs on; now it sets the backlight chip up completely.
+  If it happens again, connect USB **before a restart**: "button: pressed" missing = the button; "touch: awake, backlight [7, brightness,
+  errors]" there but dark = the backlight chip.
+- The button is a program of its own (`src/bin/button.rs`): if its registers refuse access, only that program stops.
+  "button: ready" in the USB text says that it works.
+- It counts a press when the button comes up again. After a second it is a long one: the GUI shows the menu, also from sleep. The
+  button's program then asks the phone's firmware (PSCI) to restart or switch off; settings are saved first, and the menu says
+  if a text or drawing is not saved. No passcode is needed for the menu: holding the button for 5 s switches off anyway.
+
+## Wi-Fi
+- The card is an M.2 module on SDIO, controller USDHC2 (0x30b50000). The internal storage is on USDHC1
+  (0x30b40000), which only the storage program gets.
+- Purism built in the Redpine RS9116 (SDIO ID 041b:9116) until December 2022, then the SparkLAN
+  WNFB-266AXI(BT) with Broadcom BCM43752 (02d0:aae8). They need completely different drivers.
+- Power: 3.3 V GPIO3_10. Enable pins GPIO3_25 (Bluetooth) and GPIO4_29 (Wi-Fi): Linux holds them high
+  during power on and then low. The driver tries that, then high. Slot pin GPIO2_12, low = card there.
+- Stages: 1 identify the card; 2 wake the chip and load the firmware (both work on
+  the phone); 3 scan and list networks; 4 join a WPA2 network; 5 address (DHCP), names (DNS), time (NTP).
+- Seen on the phone (2026-12-24): 02d0:aae8, chip rev. 2, 1280 KB memory, details 0000. So enable pins low
+  is right. The slot pin said "empty" although the card works: do not rely on it.
+- Only the Broadcom card gets a driver. A Redpine card would only be named.
+- Firmware: closed, 0.8 MB, not in this project and not in the image. Purism's package source.puri.sm/Librem5/fw/firmware-brcm43752-nonfree has no licence
+  file (looked 2026-12-24), so do not add it.
+- The phone also has a 2 MB NOR flash chip (SPI, ecspi1), apart from the eMMC. Purism's "firmware
+  jail" is a squashfs from 0x30000 on, and its build includes this card's files. PureOS mounts it over
+  /lib/firmware at boot and sends the firmware to the card. We read it from there too:
+  `src/nor.rs` (knows only the read command) and `src/squash.rs` (squashfs with zlib). At 1 MHz this
+  takes roughly 5 to 10 seconds. The first 0x30000 bytes belong to the USB-C controller; never write to
+  this chip.
+- Files: brcmfmac43752-sdio.bin (code), .txt (settings of this card), .clm_blob (radio rules of each
+  country, sent to the firmware before the first search; without them it goes on with fewer channels).
+- Stage 3 (`src/scan.rs`): messages go through function 2 of the card, polled, one command at a time. Order: no
+  bundled messages, radio rules, only the events that we need, radio on, `scan_ver`, then `escan` in the
+  old or the new form. Only names, strength, channel and open/locked are kept, never sent anywhere; the
+  USB text has only the number of networks.
+- Driver: `src/sdio.rs` (card protocol), `src/brcm.rs` (chip), `src/bin/wifi.rs` (controller, power),
+  `src/wifi.rs` (shared page). Off until the user turns it on. Priority 5, below the GUI.
+- Stage 4 (`src/join.rs`, `src/wpa.rs`): we do the WPA2 handshake ourselves, because it is not known whether this firmware can. The
+  firmware gets the finished keys and encrypts. With AES only; older networks are refused. A network with the
+  same name as the saved one but less protection (open, or WPA2 instead of WPA3) is not joined.
+- WPA3: the firmware on the phone says "sae" and "extsae", but not "idsup", and refuses the command `sup_wpa` (-23, 2026-12-24):
+  it can not log in by itself, which is the only way that Linux's brcmfmac knows. So we do it as bcmdhd in Android does: the
+  firmware sends event 36 or 194 (below), we tell it to wait (`assoc_mgr_cmd`), our messages go out with the same command and the answers come
+  as event 3, then it goes on, and the usual handshake follows with newer ciphers.
+- **"join" has two forms.** Newer firmware wants a version before the name and before the address; in the wrong form it finds no
+  network. It says which with `join_ver`, or `wlc_ver` is 14.2, 14.4, 16.1 or later (list from Linux and bcmdhd). The phone has
+  12.1, so the old form, which we always sent: this was **not** the reason for "NotFound".
+- **Two events can mean "begin the login"**: 194 (`AUTH_START`), or 36 (`JOIN_START`) in the bcmdhd that knows this chip. We only had 194
+  switched on. In the second try with that version nothing at all came for 12 seconds, as if the firmware was waiting for us. Now both are
+  on, and the second one is ignored if both come. **Confirmed on the phone**: event 36 came, and the login worked.
+- **On the phone with WPA3 (2026-12-24):** try 1: login done, then event 0 status 2 (timeout). Try 2: joined, address, time from the
+  internet; after 31 s event 12 (the access point ends it). Try 3: login done, then event 0 status 1. Try 4: event 3 status 1, the
+  login itself refused. Try 5: joined, ended after 31 s again. Then refused twice as try 4. All at 2.4 GHz with a strong signal. The two
+  connections lasted 30.985 and 30.998 s: **a fixed time of about 30 s**, so not the signal. The reasons were not in the text; now they are ("wifi: at N ms event E, status S,
+  reason R"; event 7 is the answer to our wish to join). **At 5 GHz with the next version: joined at the first try, still there after 326 s**,
+  when watching ended. Same network, same login. So the router probably pushes us from 2.4 to 5 GHz ("band steering"); not proved, since
+  no refusal has come since the reasons are in the text. Not tried: hours, asleep, walking away until 5 GHz is weak.
+- Several access points with one name: 5 GHz counts 15 dB more, and the one where it failed last comes last (`rank` in `scan.rs`).
+- PureOS could not join this network with WPA3 either, WPA2 on a hotspot worked (owner). That fits: Linux's driver knows no other WPA3
+  login than the one by the firmware, which this firmware refuses.
+- As Linux and Android we now also give the channel on which we heard the network, with longer times, and say `wpa_auth` again after
+  `mfp`. The first try ended with "no such network" (event 0, status 3) with a strong signal; not seen again since.
+- "events" in the USB text: the first events while joining, each with its status. 0 = joined or not (3: no such network), 3 = login message,
+  16 = link, 36 or 194 = the firmware wants the login. An empty list: the firmware said nothing at all.
+- `src/sae.rs` is the login itself: P-256, "hunting and pecking". Not there: the newer way to the point (H2E), which access points on 6 GHz
+  demand. Refused with status 126 or 1 = perhaps that. "login" in the USB text: 1 our message is sent, 2 theirs was good, 3 done.
+- Random numbers come from what the radio receives and when, mixed with SHA-256. The chip's own generator (CAAM) would be better.
+- Networks with both (`Both` in `wpa.rs`) are saved and joined with WPA3. One that is saved with WPA2 stays with WPA2 until it is forgotten and
+  chosen again: only a key was saved, and WPA3 needs the password. Saved with WPA3, a network with only WPA2 is never joined, so if
+  WPA3 fails somewhere there is no way back to WPA2 by itself, on purpose: someone could force that. Networks that have WPA3 but no PMF, or old
+  ciphers, count as WPA2. In a network with both, an access point that has only WPA2 is not used either.
+- We join exactly the access point that we heard (as Linux): another one with the same name may be protected in another way, and
+  then the handshake would stop and look like a wrong password.
+- PMF: for WPA3 always, for WPA2 if the network has it and the firmware knows `mfp`. With WPA2 we pass on the key (number 4 or 5),
+  and message 3 of the handshake must say the same about PMF as the search did. Only the usual cipher (AES-CMAC).
+- One network is saved, in the Settings file: its name, and the key made from the password for WPA2, or **the password itself** for
+  WPA3. The file is not encrypted. Its old block is overwritten with zeros each time (`src/fs.rs`), but the storage chip may
+  keep a copy that a laboratory could read.
+- It tries again by itself: at once after a loss, then after 30 s and up to 5 min. After three wrong passwords it stops, unless the
+  password was right before.
+- Stage 5 (`src/net.rs`): only what the clock needs. Server from the router (option 42) or pool.ntp.org, every 6 hours. NTP is not
+  signed: somebody in the network can set a wrong time.
+- The driver works when the clock program wakes it once a second, without the card's interrupt.
+- Isolation: the Wi-Fi program is alone in its address space, with the lowest priority, and shares one page with the GUI. It can not
+  reach files, screen or touch. Weak: it can also write the clock and pin registers of the whole chip (CCM, IOMUXC), and WPA2 and
+  network code are in the same program as the driver. Better later: a small program that owns those registers.
+- Data goes word by word through the controller at 25 MHz, without DMA and interrupts. Simple, and
+  enough for loading; look again when networks work.
+
+## USB debugging
+Goal (owner, 2026-12-24): the owner no longer has to describe or type what the phone shows.
+- [x] a. The `usb` program makes the phone a USB serial port (`src/usb.rs`). Works on the phone with macOS.
+- [x] b. `println!` also writes to 32 KB of shared memory (`src/log.rs`), which `usb` sends. Output only.
+  What the kernel prints (a crashed program) goes only to the UART; a Rust panic message does get there.
+- [x] c. A switch in Settings, off by default. Commands to the phone (picture of the screen, touches):
+  decide when a and b work.
+- [x] d. Update over the cable (owner, 2026-12-24): `./update.sh`, `tools/update.py`, `src/update.rs`. A magic text, size and CRC-32, then
+  the system, which `usb` puts into 16 MB of memory shared only with `storage`. `replace` in `src/emmc.rs` writes it to one of two places
+  (33 and 49 MB from the start, 16 MB each; the original at 4 MB stays), reads it back, and then changes the first block, which says what
+  the boot loader starts. Answers are lines from `storage`. **Not yet used on the phone.** The FAT partition then still has the
+  original, which only matters for U-Boot. Going back by itself after a bad start would need a change of the boot loader.
+- [ ] e. Start a new system over USB into memory, without SD card and without writing anything: `uuu` starts
+  Purism's U-Boot from `backup/boot0.img`, then sends `loader.img`. Needs that copy. Not tried.
+- Hardware: USB-C is on the DWC3 controller at 0x38100000, PHY 0x381f0040, power domain `pgc_otg1`, role
+  chip TPS6598x on I2C @ 0x3f. USB 2 is enough. The second controller (0x38200000) has the hub with the SD reader.
+- Interrupt SPI 40, power domain 2 in the firmware call. USB 2 only, one transfer at a time, polled commands.
+- The TPS6598x has its own firmware and is not touched. The processor's flash mode works as a USB device
+  through it, so ours should too.
+- QEMU has the DWC3 only as a host, so the driver is tested with a simulated controller (`tests/usb.rs`).
+
+## Storage
+- What is where on the chip (29820 MB on the owner's phone):
+  | From | Size | What |
+  |---|---|---|
+  | 0 | 4 MB | first block: partition table, and which system to start; Purism's first stage and our boot loader are in the chip's own boot area |
+  | 4 MB | 61 MB | for the system: the one from `flash.sh` (about 3 MB) at 4 MB, places for updates at 33 and 49 MB |
+  | 65 MB | 1 GB | files |
+  | 1089 MB | 28.7 GB | not used |
+- Format: **exFAT** (owner wanted more and longer names, 2026-12-24; before: BFS from UnixWare with 254 files and 14 letters).
+  Chosen because files can be contiguous without a table, names can be long, and macOS can check and read what we write
+  (`tests/exfat.sh`). ext2 would need more code, Minix v3 has names of 60 letters.
+- One directory. Each file has a slot of 256 bytes: file, stream, up to five parts of the name, and an entry of our own with the
+  folder's number, which the format allows and others skip. A slot never crosses a block, so **every change is one block**.
+- A replaced file is written to free space first, then its slot switches to it. So a power cut leaves the old or the new
+  file. This relies on 512 byte writes being atomic. The bitmap may then have clusters that nobody uses; starting corrects it.
+- Limits: 65551 files (the directory has 16 MB from the start), 64 letters, 4 GB per file, a file needs one free gap. A file fills
+  whole blocks of 4 KB. "tea" and "Tea" are the same name, and " * / : < > ? \ | are not allowed; `file_name` in the GUI replaces them.
+- Computers may read such a volume but not write to it: we refuse slots that are not ours ("Corrupt").
+- `storage` keeps the list of all files, sorted, in 6 MB of memory that the GUI can only read.
+- Folders are fixed (owner: no Unix tree): Documents, Pictures, Personal, Archive, Config, and
+  Applications, which only shows the apps. A folder is only a number, so moving changes one block. A name
+  exists only once on the whole disk.
+- Files named Contacts, Calendar and Settings belong to those apps, in any folder. They cannot be renamed, and
+  nothing else can get these names. Of the others, a file of exactly 363600 bytes is a drawing (the canvas, two
+  pixels per byte) and the rest are notes. Draw lists the drawings in Pictures, Notes the notes in Documents.
+- The partition editor shows the real sizes, but its buttons do nothing, and the storage program has no request
+  that could change partitions. A real one must never touch the system or a disk that is not ours.
+- In QEMU the storage program never formats. `tools/mkexfat.rs` makes an empty volume, or one with many notes.
+- On the phone (`src/bin/storage.rs`): a disk is ours only if its first block has our marks, which only our image
+  writes. Then files are in its second partition (type 0x7f, 1 GB from 65 MB on, not part of the image, so a
+  new image keeps it). It is formatted if it has no exFAT. **So the first start
+  of this version erases the files of older ones** (owner agreed, 2026-12-24), settings and saved Wi-Fi network too. On any other disk nothing
+  is written (updates refuse it too), and files are in 4 MB of memory, gone at power off.
+- eMMC: four data lines, 25 MHz, polled, at most 64 KB per command, 1.8 V signals.
+- The SD reader is on USB (controller, hub and card reader drivers needed). The internal eMMC
+  is a plain controller, USDHC1 at 0x30b40000, so its driver is much smaller.
+- The copy of the boot area can not be made in flash mode: the processor's own program only takes programs into
+  memory, and the program to send would be the very U-Boot that is in the copy. So it is made in PureOS.
+- Purism's flash script writes the **whole** eMMC, so flash mode erases PureOS and all data.
+  Its U-Boot can also run commands sent over USB (`ucmd`), which may allow loading our
+  system into memory without writing anything. Not tried.
+
+## Next step
+1. **On the phone:** does Wi-Fi stay for hours, and in sleep? We do not change to another access point while connected: when the signal
+   goes, the connection ends and we join again.
+2. If it ends, read the text: "wifi: possible" (all access points of the network), "joining", and after a failure the events with status and reason.
+   The reason of event 12, 11, 5 or 6 says why the router ends the connection (802.11 reason codes: 4 idle, 12 pushed to another
+   access point, 34 our answers do not arrive); the status of event 3 or 7 why it refuses (17 full, 30 try again later, 82 pushed).
+3. Then what is still open above: power menu, LEDs in sleep, battery screen, a clean picture after waking.
+4. Heat: "Asleep .. mA" in Settings > Battery after some minutes of sleep without a cable, cellular switch on and off.
+   Clock: is the time still there after sleep with Wi-Fi off? Maps: "maps: drawn in", and how it feels.
+5. Does charging start each time the cable is plugged in? "clock: USB-C roles" in the USB text says what was changed. Again not noticed: "Details", see Charging.
+6. Ask the owner: shall files use the free 28.7 GB? The format can do it (tested with 29 GB), but the partition must grow.
+
+No answer from the Wi-Fi card means: look at the switch on the side first (it must be off for flash mode).
+The phone starts from its own storage with our loader, not from SD cards.
+
+## What is tested, and what is not
+| | |
+|---|---|
+| Filesystem: power loss at every write, damaged disks, 65551 files, 1 and 29 GB | On the computer (`tests/fs.rs`), checked by a second reader written from the specification, and by macOS (`tests/exfat.sh`). **The phone made one and reads it** (2026-12-24); many files and power loss only on the computer |
+| Names of 64 letters, 65500 files in the apps | Tested in QEMU (`tests/gui.py`). **Not on the phone** |
+| Update over USB | Receiver and chip simulated (`tests/update.rs`, `tests/emmc.rs`), the script with pretend phones (`tests/update.py`), a whole update with restart on an emulated i.MX8M Mini (`tests/imx.py`). **Works on the phone** (2026-12-24) |
+| Files across a power cut, no disk, foreign disk | Tested in QEMU (`tests/gui.py`) |
+| Wi-Fi: card protocol, waking the chip, loading firmware | Tested with a simulated card and chip (`tests/sdio.rs`, `tests/brcm.rs`), built from what Linux's driver says. **Works on the phone** with the real firmware (2026-12-24) |
+| Wi-Fi: messages, search, list of networks | Simulated firmware that accepts only what Linux would send (`tests/brcm.rs`); the screen in QEMU. **Works on the phone** (2026-12-24) |
+| Wi-Fi: WPA3 and PMF | The example in the standard (`tests/sae.rs`), a second implementation with OpenSSL (`tests/wpa.py`), a simulated access point behind the simulated chip (`tests/brcm.rs`); login screen in QEMU. **Works on the phone**, 326 s at 5 GHz without a break; at 2.4 GHz the router ended it after 31 s (2026-12-24) |
+| Screen and touch chip off in sleep, own use of the phone | Register values and order on an emulated i.MX8M Mini. **Not on the phone** |
+| Wi-Fi: joining, WPA2 handshake, keys | Published test vectors, a second implementation in Python with OpenSSL (`tests/wpa.py`, `tests/wpa.rs`), a simulated access point behind the simulated chip (`tests/brcm.rs`); login screen in QEMU. **On the phone only with WPA3** (2026-12-24) |
+| Address, names, time | A strict simulated router, damaged packets, and the real internet through QEMU's network (`tests/net.rs`). **Works on the phone** (2026-12-24) |
+| Wi-Fi controller: commands, blocks and words both ways, a missing card is noticed | Tested on an emulated i.MX8M Mini with a memory card in the slot. **Works on the phone** (2026-12-24) |
+| Reading and unpacking the Wi-Fi firmware from the flash chip | **Works on the phone** (2026-12-24) |
+| eMMC driver, which disks are ours; unpacking squashfs | Tested with a strict simulated chip (`tests/emmc.rs`) and volumes from the real mksquashfs (`tests/squash.rs`). **Works on the phone** (2026-12-24) |
+| Files on the eMMC: kept over a restart, nothing written outside our partition or on a foreign disk | Tested on an emulated i.MX8M Mini. **Kept on the phone** (2026-12-24, still with BFS) |
+| Our boot loader: starts the system from the eMMC in EL2, refuses a damaged one | Tested on an emulated i.MX8M Mini. **Works on the phone** behind Purism's first stage (2026-12-24); refusing a damaged system only in emulation |
+| USB debugging | Serial port with a strict simulated controller (`tests/usb.rs`), shared text on an emulated i.MX8M Mini. **Works on the phone** with a Mac (2026-12-24) |
+| `flash.sh`, `tools/bootarea.py` | Tested with a made-up boot area and a fake uuu. **Work on the phone** with our loader (2026-12-24) |
+| Clock chip and tick on the phone | A real clock chip and one that lost its time, on an emulated i.MX8M Mini. **Works on the phone** (2026-12-24) |
+| Charging limits | Any register contents and temperatures (`tests/charger.rs`), an emulated charger, battery and USB-C controller (`tests/imx.py`). **Limits active on the phone** (2026-12-24); warm and cold only in emulation |
+| Power button, sleep, brightness | Commands on the bus and the interrupt on an emulated i.MX8M Mini, a simulated bouncing contact (`tests/press.rs`). **Works on the phone** (2026-12-24) |
+| Long press, menu, reboot, shut down, LEDs in sleep, battery screen, charge limit, holding Del | QEMU (`tests/gui.py`, `tests/press.rs`), LEDs and battery values on an emulated i.MX8M Mini. **Not on the phone** |
+| Memory slowed down in sleep | Order of the firmware calls (`tests/memory.rs`), an emulated i.MX8M Mini without that firmware. **Not on the phone** |
+| Time without the chip, freeing the bus, setting the chip | Computer (`tests/rtc.rs`), setting it in QEMU. **Not on the phone**; writing to the real chip only at a first start |
+| Maps | Signatures against a second implementation (`tests/ecdsa.py`), TLS against OpenSSL (`tests/tls.sh`), TCP with loss (`tests/tcp.rs`), tiles (`tests/map.rs`), the app in QEMU (`tests/gui.py`), its packets through the phone's Wi-Fi driver with a simulated chip (`tests/brcm.rs`). **Not on the phone** |
+| Lock screen, passcode, themes | Tested in QEMU (`tests/gui.py`, `tests/theme.rs`). **Not on the phone** |
+| Clock app, draw, notes, phone, contacts, calendar, files, disk, settings | Tested in QEMU only (`tests/gui.py`, `tests/date.rs`) |
+| seL4 boot, runtime, GUI, touch handling | Tested in QEMU (`tests/gui.py`) |
+| I2C, touch report decoding, backlight commands, failure codes | Tested on an emulated i.MX8M Mini (`tests/imx.py`) |
+| DSI, PHY and LCDIF register values | Match the Linux formulas (`tests/imx.py`) |
+| Power domain, DSI PHY lock, backlight, touch controller found | **Works on the phone** (2026-12-24) |
+| Home screen, buttons, drawing | **Work on the phone** (2026-12-24) |
+| Panel answers over DSI, 60 frames per second | **Works on the phone** (2026-12-24) |
+| Touch interrupt on GPIO1_27 | **Works on the phone** (2026-12-24) |
+| U-Boot starting the card with Vol-, seL4 booting | **Works on the phone** (2026-12-24) |
+
+## Notes for later
+- Each note is a file, named after its first line. Contacts and events are one file each: up to 32
+  texts, a 0 byte after each one. A contact is name and number on two lines, an event starts with its
+  date. Limits: 480 letters per text, ASCII only, and the cursor stays at the end.
+- Text fields: an app sets `self.form = Some(Form::new([...]))` and gets fields and keyboard.
+- Crates: `sel4-sys` alone brings about 60 packages (bindgen, pest), so `src/rt.rs` replaces it.
+- The video PLL runs at 8x the pixel clock and also feeds the DSI PHY (1/26).
+- DSI link, seen on the phone. Spare capacity for one line with sync and blanking bytes, and the result
+  with sync events: -3.7 % static, +0.8 % sometimes static, +19 % (600 Mbit/s) clean.
+- Sync pulses (what Linux uses) never gave a clean picture: black or vertical stripes, also at 600 and
+  725 Mbit/s. The reason is not known. Panel commands still use it, because they always got through
+  that way; at 487 Mbit/s they failed half the time with sync events. Not tried at 600.
+- Burst mode faded to black (at 487 Mbit/s).
+- In the second run all four self-test answers were green: pixels leave the LCDIF, no memory errors,
+  panel voltage on, no receive errors.
+- The display memory path clock (RTRM, CCM 0x8b00) must be set, it seems: before that the screen
+  stayed empty with every check green. Mode 0 was used then, so this was not tested separately.
+- The panel is chosen from the board revision fuses (4 or higher: YS, otherwise Mantix).
+- Data enable is active low between LCDIF and DSI (`nwl_dsi_timings` in Linux).
+- GPC faults when a program in user mode reads it, although the firmware opens all access filters
+  (CSU, AIPSTZ). Probably the block itself only takes privileged accesses. GPIO, IOMUXC, CCM and
+  OCOTP work from user mode. Purism's TF-A: source.puri.sm/Librem5/arm-trusted-firmware, `librem5`.
+- U-Boot already switches on the PMIC rails LDO5 to LDO7, so there is no PMIC driver.
+- The console uses the debug kernel's print call; a release kernel does not have it.
+- Image size stays at 65 MB (owner's decision, 2026-12-24). About 3 MB is real data; the rest is free space
+  in the FAT16 partition, set by `SECTORS` in `tools/sdimage.py`, and now also the two places for updates.
+
+## Log
+- 2026-12-24: Hardware and boot chain researched. Runtime, GUI, drivers, tests and
+  image script written. All QEMU tests pass. First image built, not yet flashed.
+- 2026-12-24: Filesystem and storage program added, drawings and counter are saved (QEMU only).
+- 2026-12-24: First try on the phone: green LED, then PureOS. Stage colors added to `boot.cmd`.
+- 2026-12-24: Second try on the phone: seL4 boots, display setup stops. Step blinks added.
+- 2026-12-24: Third try on the phone: crash at the power controller. Now done by a firmware call.
+- 2026-12-24: Fourth try on the phone: all steps pass, touch found, screen lit but empty. PLL load fixed, self-test added.
+- 2026-12-24: Fifth try on the phone: stopped at the clocks by the PLL change. Change undone, self-test extended.
+- 2026-12-24: Sixth try on the phone: frames, panel answer and panel state are good, no picture. RTRM clock set, five settings to try.
+- 2026-12-24: Seventh try on the phone: **first picture**. Stripes perfect with sync events. Self-test and boot pauses removed.
+- 2026-12-24: Self-test run again on the phone: rounds 2 and 3 good, all four answers green.
+- 2026-12-24: Eighth try on the phone: **GUI and touch work**, but only in half of the starts. Command order restored, retry added.
+- 2026-12-24: Ninth try on the phone: every start works, sometimes heavy static. Linux clocks, comparison test added.
+- 2026-12-24: Tenth try on the phone: clock ratio idea disproved, the DSI link is too slow. Now 600 Mbit/s.
+- 2026-12-24: Eleventh try on the phone: **clean picture** at 600 Mbit/s with sync events. Self-test removed.
+- 2026-12-24: Owner confirms that the phone works well with the final image: action 12 done.
+- 2026-12-24: Clock, notes, phone, contacts and calendar added and tested in QEMU.
+- 2026-12-24: Files and Disk apps, folders, one file per note, shared text fields. Tested in QEMU.
+- 2026-12-24: Settings app. Wi-Fi driver stage 1 (identify the card), not yet on the phone.
+- 2026-12-24: Wi-Fi stage 2: chip driver and firmware loader for the BCM43752, without the firmware.
+- 2026-12-24: Firmware read from the flash chip, eMMC storage, one image for card and phone, `flash.sh`, our
+  own boot loader. All tested in emulation only.
+- 2026-12-24: Twelfth try on the phone, from the SD card: **the Wi-Fi firmware runs**, read from the flash chip.
+- 2026-12-24: The owner's copy of boot0 is empty; the boot loader must be in the main storage. `flash.sh` stopped by itself.
+- 2026-12-24: USB debugging written: serial port, shared text, switch in Settings.
+- 2026-12-24: New copy from the start of the main storage: Purism's U-Boot 2022.10 is there, all parts complete.
+- 2026-12-24: Wi-Fi stage 3 written: messages to the firmware, search, list in Settings.
+- 2026-12-24: First try of `flash.sh` on the phone: macOS refused access (-3) at the first step, nothing was
+  written. It now starts `uuu` with `sudo`.
+- 2026-12-24: **The system runs from the phone's own storage**, first with U-Boot, then with our Rust boot loader.
+- 2026-12-24: **USB debugging works** with the owner's Mac at the first try. All drivers start; the storage chip has
+  29820 MB and is recognized as ours, 0 files at that start.
+- 2026-12-24: **The Wi-Fi search works on the phone** at the first try, started by our own boot loader: 34 access
+  points heard, 10 networks shown.
+- 2026-12-24: Clock driver for the phone (`src/bin/clock.rs`). In emulation device interrupts did not arrive because ATF is
+  missing there; the test now does ATF's part. `flash.sh` installs only our loader. Counter removed, many drawings,
+  filesystem screen, placeholder partition editor. The test "in memory" had used an old program; now the real one.
+- 2026-12-24: Phone very hot at idle. Wi-Fi card now off after each search; power is reported over USB (`power.rs`).
+- 2026-12-24: On the phone: notes stay, the clock runs, the power report works. Charger found at its own defaults; safe limits added.
+  Brightness, lock screen, passcode, power button with sleep and themes added.
+- 2026-12-24: On the phone: charging limits active, the power button sleeps but did not wake. Button and backlight made robust, both report over USB.
+- 2026-12-24: Owner confirms that the phone wakes up. Added: WPA2 with a saved network, address, time from the internet, battery
+  in the top bar and in Settings, charge limits, hold Del, LEDs off in sleep, power menu. All in emulation only.
+- 2026-12-24: Warm in sleep: the phone was charging, and the panel and picture signal went on. Both off in sleep now, and the
+  phone measures its own use. WPA3 (by the firmware) and PMF written. In emulation only.
+- 2026-12-24: First try to join on the phone: the firmware refuses to do WPA3 by itself. Written: the login (`sae.rs`), as Android
+  does it. A time limit was too strict when other programs were busy (the first read of the flash chip failed once).
+- 2026-12-24: Second try on the phone: the firmware takes all settings, but finds no network. "join" now has the form that the firmware wants,
+  and a login message that comes very quickly is not lost any more. WPA2 has used the same command, so it could not work either.
+- 2026-12-24: Update over USB debugging, tested with a complete update and restart in `tests/imx.py`.
+- 2026-12-24: exFAT instead of BFS, for more files and longer names. The list of files is shared memory now, sorted by `storage`.
+  Partition screen reworded. This plan brought up to date.
+- 2026-12-24: exFAT works on the phone. Third try to join: "join" already had the right form (firmware 12.1), so that was not the reason. The
+  firmware now may begin the login with event 36 too, gets the channel, and `wpa_auth` after `mfp`. All tests pass in emulation; not on the phone yet.
+- 2026-12-24: First update over USB on the phone: works, but the script did not see it: opening the port dropped the first texts. Fixed.
+- 2026-12-24: **WPA3 works on the phone**, with address and time from the internet, but the router ended it after 31 s. Reasons are in the
+  USB text now, 5 GHz is preferred, and another access point is tried after a failure.
+- 2026-12-24: With 5 GHz preferred, WPA3 joined at the first try and stayed (watched for 326 s). The second update over USB went through.
+- 2026-12-24: Networks with WPA2 and WPA3 are joined with WPA3. Found why the charger and the computer were at times not noticed: reversed
+  USB-C roles. The phone is always the charged side and the device now. In emulation only.
+- 2026-12-24: Networks with WPA2 and WPA3 are joined with WPA3. Reversed USB-C roles found and corrected. Memory slowed down in sleep.
+- 2026-12-24: Maps app drafted: TCP, TLS, vector tiles, search, two fingers. The clock no longer depends on Wi-Fi. All in emulation only.
+- 2026-12-24: Address search with Photon (default), TLS 1.2 for it, and Mozilla's list instead of one root.
+- 2026-12-24: Certificates on P-256 and P-384, and SHA-384: 111 of Mozilla's 113 roots can be used.
+- 2026-12-24: Seen on the phone after a restart: WPA3's login works, then the access point answers "30, not now" (it still thinks that the phone
+  is connected), and we went to the other access point, which declined (37, cause not known), with 30 and 60 seconds of waiting. Now "30" means the same
+  access point again after a second, and the first three refusals are tried again after a second. The settings say "joining" until then. Not yet tried on the phone.
+- 2026-12-24: Maps, pinching: when the first of two fingers was lifted first, the touch driver gave the old finger's place for the one that is left, so
+  the map jumped by the distance between them. Fixed and confirmed on the phone (`Fingers` in `src/input.rs`, `tests/touch.rs`). Changing the level of the tiles moves nothing
+  (`tests/map.rs`, and `tests/gui.py maps` measures a pinch). Names of places do get new places when the picture is drawn again.
+- 2026-12-24: The owner says that the Wi-Fi connects and the map no longer jumps.
+- 2026-12-24: Wi-Fi settings: the list no longer closes while the card is started again, keeps its order until the user searches again, and is drawn
+  without flashing (`draw_again`). Details of the connection (signal and speed measured each second while they are shown). DNS server: the network's,
+  Cloudflare, Quad9, Google or any other; it is used by the clock and by Maps. Address (MAC): made up for each network (the default), new each time,
+  or the card's own. It is set before the radio is on. The made-up ones come from a random number (`mark`) in the Settings file, so the card's own can
+  not be found out from them. Searches without a chosen network use a random one. Not yet tried on the phone: whether the firmware takes another address
+  (if not, it keeps its own, and the details show that).
+  Limits: one DNS server, not encrypted, for all networks.
+- Open: on 2026-12-24 `tests/imx.py` failed once in 11 runs: after an update the emulated phone did not come back within 60 seconds. Ten more runs, also
+  under the same load, were good. Cause not known; if it happens again the test prints the log.
