@@ -4,7 +4,7 @@
 #![no_std]
 #![no_main]
 
-use l5os::brcm;
+use l5os::{battery, brcm};
 use l5os::imx::{clock_root, gate_on, gpio_out, pin, GPIO2, GPIO3, GPIO4};
 use l5os::nor::Nor;
 use l5os::join::{Connection, End};
@@ -49,6 +49,7 @@ struct Driver {
     ready: bool,   // it had an address
     proved: bool,  // the password was right once
     failures: u32, // since then
+    looked: u64,   // when there was no card
     retry: Option<u64>, // when
     hurry: u64, // until then do not wait for the next second
     tried: [u8; 6], // the last access point
@@ -61,6 +62,7 @@ struct Driver {
 // Milliseconds.
 const HURRY: u64 = 20_000;
 const LONGEST_WAIT: u64 = 250; // for packets
+const LOOK_AGAIN: u64 = 15_000; // for a card
 
 fn now() -> u64 {
     now_us() / 1000
@@ -207,6 +209,25 @@ impl Driver {
             self.search();
         } else {
             power_off();
+            self.looked = now();
+        }
+    }
+
+    /// Without a card, look for one now and then: nothing says when the switch at the side is on again. (The pin for that,
+    /// see `find`, says "empty" with a card too.) Not in sleep, so also soon after waking.
+    fn look_again(&mut self) {
+        let none = self.wifi.is_none() && matches!(shared().state(), State::SwitchedOff | State::NoAnswer);
+        if !none || now() < self.looked + LOOK_AGAIN || battery::shared().is_asleep() {
+            return;
+        }
+        power_on(false);
+        let found = Usdhc::start(USDHC2, false).and_then(|mut host| identify(&mut host)).is_ok();
+        power_off();
+        self.looked = now();
+        if found {
+            println!("wifi: there is a card now");
+            (self.failures, self.avoid) = (0, [0; 6]);
+            self.start();
         }
     }
 
@@ -439,6 +460,9 @@ fn update(driver: &mut Driver) {
             driver.start();
         } else if wish.searches != before.searches {
             if driver.wifi.is_some() { driver.search() } else { driver.start() }
+        }
+        if wish.on {
+            driver.look_again();
         }
         if wish.looks != before.looks {
             driver.look();

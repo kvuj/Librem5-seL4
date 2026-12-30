@@ -1,7 +1,7 @@
 //! i.MX8MQ basics shared by the phone's drivers: clocks, pins, GPIO, LED and I2C.
 
 use crate::mmio::Regs;
-use crate::rt::{delay_us, wait_us};
+use crate::rt::{call, delay_us, wait_us};
 
 const IOMUXC: Regs = Regs(0x3033_0000);
 const OCOTP: Regs = Regs(0x3035_0000);
@@ -179,6 +179,23 @@ impl I2c {
         result
     }
 
+    /// For the camera program, which has no bus of its own: the other side of `Bridge`. Only for these chips.
+    pub fn serve(&self, chips: &[u8], [chip, bytes, what]: [usize; 3]) -> usize {
+        let (chip, count) = (chip as u8, what & 7);
+        let bytes = (bytes as u32).to_be_bytes();
+        if !chips.contains(&chip) || !(2..=4).contains(&count) {
+            return FAILED;
+        }
+        let bytes = &bytes[4 - count..];
+        if what & READ == 0 {
+            return self.write(chip, bytes[0], &bytes[1..]).map_or(FAILED, |_| 0);
+        }
+        let mut byte = [0];
+        let done = self.start(chip, bytes[0]).and_then(|_| self.send(bytes[1])).and_then(|_| self.receive(chip, &mut byte));
+        self.stop();
+        done.map_or(FAILED, |_| byte[0] as usize)
+    }
+
     fn receive(&self, addr: u8, buf: &mut [u8]) -> I2cResult {
         self.set(CONTROL, ENABLE | MASTER | TRANSMIT | NO_ACK | RESTART);
         self.send(addr << 1 | 1)?;
@@ -196,6 +213,36 @@ impl I2c {
             *byte = self.get(DATA);
         }
         Ok(())
+    }
+}
+
+/// A chip on the bus of another program, which passes on what is for it. Its registers have numbers of two bytes.
+pub struct Bridge {
+    pub channel: usize,
+    pub chip: u8,
+}
+
+/// In the first word of a call: it is for `I2c::serve`.
+pub const FOR_CHIP: usize = 1 << 16;
+const READ: usize = 1 << 3;
+const FAILED: usize = usize::MAX;
+
+impl Bridge {
+    fn ask(&self, bytes: usize, what: usize) -> Option<usize> {
+        call(self.channel, [FOR_CHIP | self.chip as usize, bytes, what]).filter(|&answer| answer != FAILED)
+    }
+    pub fn read1(&self, register: u16) -> Option<u8> {
+        self.ask(register as usize, READ | 2).map(|byte| byte as u8)
+    }
+    pub fn write1(&self, register: u16, value: u8) -> I2cResult {
+        self.ask((register as usize) << 8 | value as usize, 3).map(|_| ()).ok_or(I2cError)
+    }
+    pub fn write2(&self, register: u16, value: u16) -> I2cResult {
+        self.ask((register as usize) << 16 | value as usize, 4).map(|_| ()).ok_or(I2cError)
+    }
+    /// For a chip without registers.
+    pub fn write_bare(&self, value: u16) -> I2cResult {
+        self.ask(value as usize, 2).map(|_| ()).ok_or(I2cError)
     }
 }
 

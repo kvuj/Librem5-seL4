@@ -10,6 +10,7 @@ pub const HEIGHT: i32 = 1440;
 /// The GUI has more pictures of the same size, to prepare what will be shown.
 const SPARE: usize = 0xa000_0000;
 const SPARE_SIZE: usize = 0x40_0000;
+const LINE: usize = WIDTH as usize * 4;
 static TARGET: AtomicUsize = AtomicUsize::new(FB_ADDR);
 
 /// Picture 0 is the screen, 1 to 4 are the others.
@@ -22,13 +23,24 @@ pub fn draw_on(picture: usize) {
     TARGET.store(address(picture), Relaxed);
 }
 
+/// Let `draw` fill whole lines of the screen.
+pub fn lines(from: i32, count: i32, draw: impl FnOnce(&mut [u32])) {
+    let start = TARGET.load(Relaxed);
+    draw(unsafe { core::slice::from_raw_parts_mut((start as *mut u32).add((from * WIDTH) as usize), (count * WIDTH) as usize) });
+    clean(start + from as usize * LINE, count as usize * LINE);
+}
+
 /// Copy lines of a picture to another one, from line `from` to line `to` on.
 fn copy_lines(source: usize, from: i32, target: usize, to: i32, count: i32) {
-    const LINE: usize = WIDTH as usize * 4;
     let (source, start) = (address(source) + from as usize * LINE, address(target) + to as usize * LINE);
     let bytes = count as usize * LINE;
+    unsafe { core::ptr::copy_nonoverlapping(source as *const u64, start as *mut u64, bytes / 8) };
+    clean(start, bytes);
+}
+
+/// The display does not see the cache.
+fn clean(start: usize, bytes: usize) {
     unsafe {
-        core::ptr::copy_nonoverlapping(source as *const u64, start as *mut u64, bytes / 8);
         for line in (start & !63..start + bytes).step_by(64) {
             asm!("dc cvac, {}", in(reg) line);
         }
@@ -53,7 +65,7 @@ pub fn stretch(rect: Rect, picture: usize, (w, h): (i32, i32), (x, y): (i64, i64
     let first = |edge: i64| ((edge - x + step - 1).div_euclid(step)).clamp(0, rect.w as i64) as usize;
     let (from, to) = (first(0), first((w as i64) << 16));
     for line in 0..rect.h {
-        let start = FB_ADDR + (((rect.y + line) * WIDTH + rect.x) * 4) as usize;
+        let start = TARGET.load(Relaxed) + (((rect.y + line) * WIDTH + rect.x) * 4) as usize;
         let source = (y + line as i64 * step) >> 16;
         unsafe {
             let out = core::slice::from_raw_parts_mut(start as *mut u32, rect.w as usize);

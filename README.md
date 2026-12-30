@@ -5,7 +5,7 @@ Rust with no external crates. Status and next steps are in [PLAN.md](PLAN.md).
 
 <p>
   <img src="pictures/lock.png" width="200" alt="Lock screen with the time">
-  <img src="pictures/home.png" width="200" alt="Home screen with ten apps">
+  <img src="pictures/home.png" width="200" alt="Home screen with twelve apps">
   <img src="pictures/maps.png" width="200" alt="Map of the area around Bonn">
   <img src="pictures/note.png" width="200" alt="Writing a note on the screen's keyboard">
 </p>
@@ -125,6 +125,10 @@ While the phone charges, the charger chip lights red by itself, without our syst
 a second means that it has stopped because something is wrong, for example a battery that is too hot; then
 `phone.py log` has a line "power: charger fault" with the reason.
 
+## Home screen
+
+Hold a finger on an app's tile until it lights up and lifts, and drag it to another place. The others make room. The order is saved with the settings.
+
 ## Lock screen, sleep and charging
 The phone starts locked: swipe up from the lower half of the screen. Settings > Passcode adds four digits. That keeps
 curious people out, but the files are not encrypted. After five wrong tries it waits 30 seconds.
@@ -132,7 +136,8 @@ curious people out, but the files are not encrypted. After five wrong tries it w
 Press the power button to sleep, and again to wake up. Hold it for a second for a menu with Reboot and Shut down; texts
 and drawings that are not saved are lost then. In sleep the screen, its
 picture signal, the touchscreen and the LEDs are off, and the memory is slowed down. If the phone does not wake, hold the button for ten seconds.
-Settings > Battery shows what the last sleep used. The button needs our boot loader, so it does nothing
+Without a cable the phone suspends 30 seconds later: the processor is off and there is no Wi-Fi. The power button or a cable
+wakes it. Settings > Battery shows what the last sleep used. The button needs our boot loader, so it does nothing
 when the system starts from an SD card.
 
 `src/bin/power.rs` sets the charger every 10 seconds, if it is not as it should be: at most 1.5 A and 4.19 V, less from
@@ -163,7 +168,7 @@ that it can do. For finding faults:
 
 The passcode still has to be typed, and there is no command that reads files. But whoever has the cable sees what is on the
 screen and can use the phone when it is not locked. The texts are also kept as "System log" in Files > Config: saved
-before sleep, restart and shutdown, and every ten minutes if there is something new. They have no passwords or network names.
+before sleep, restart and shutdown, and every ten minutes if there is something new. They have no passwords, network names, phone numbers or messages.
 
 If it does not work, the number after "Details" says
 how far it got. It is the sum of: 1 bus reset, 2 connected, 4 asked what we are, 8 accepted, 16 a command
@@ -213,7 +218,14 @@ when you do not need it.
     rustc --edition 2021 --test -O tests/ecdsa.rs -o build/ecdsa-test && build/ecdsa-test
     rustc --edition 2021 --test -O tests/touch.rs -o build/touch-test && build/touch-test
     tests/tls.sh             # needs openssl from Homebrew; "tests/tls.sh live" asks the servers of OpenStreetMap and GNOME once
+    rustc --edition 2021 --test -O tests/gps.rs -o build/gps-test && build/gps-test
+    rustc --edition 2021 --test -O tests/modem.rs -o build/modem-test && build/modem-test
+    rustc --edition 2021 --test -O tests/sound.rs -o build/sound-test && build/sound-test
+    rustc --edition 2021 --test -O tests/photo.rs -o build/photo-test && build/photo-test && python3 tests/qoi.py
+    python3 tests/network.py build/qemu/modem   # while run-qemu.sh runs: a pretend phone network
     python3 tests/imx.py     # the phone's drivers and boot loader on an emulated i.MX8M Mini
+    python3 tests/firmware.py # the firmware for that machine, which can suspend like the phone's
+    python3 tests/kernel.py  # our kernel (kernel/build.py): 5000 suspends in a row
     python3 tests/bootarea.py    # flash.sh with a fake uuu
 
 ## Files
@@ -225,10 +237,15 @@ when you do not need it.
 | `src/parts.rs` | the partitions, and how they change without losing files |
 | `src/store.rs` | how the GUI asks the storage program for files |
 | `src/gfx.rs`, `src/input.rs`, `src/date.rs` | drawing, touch events, dates |
-| `src/bin/gui/` | the apps: `main.rs` what they do, `view.rs` how they look, `keyboard.rs` text fields for all of them, `lock.rs` lock screen and sleep |
+| `src/bin/gui/` | the apps: `main.rs` what they do, `view.rs` how they look, `keyboard.rs` text fields for all of them, `lock.rs` lock screen and sleep, `home.rs` moving the tiles |
+| `src/bin/gps.rs`, `src/gps.rs` | the GPS chip and its text |
+| `src/bin/camera.rs`, `src/camera.rs`, `src/photo.rs` | the cameras, and from their raw pictures to photos |
+| `src/bin/modem.rs`, `src/host.rs`, `src/modem.rs`, `src/sms.rs` | the modem: its power, USB, commands and messages |
+| `src/bin/sound.rs`, `src/sound.rs` | the sound of calls |
 | `src/bin/maps.rs`, `src/map.rs`, `src/places.rs`, `src/maps.rs` | the map: gets and draws it, reads tiles and places, and what the GUI sees |
 | `src/packets.rs`, `src/tcp.rs`, `src/tls.rs`, `src/cert.rs`, `src/ecdsa.rs`, `src/sha384.rs`, `src/http.rs` | its way to the internet, through the Wi-Fi program |
 | `src/rtc.rs` | the clock chip's registers, and a clock that goes on without it |
+| `kernel/` | what we add to seL4 so that the phone can suspend, `build.py` to build it, and in `sdk/` the finished kernels that `build.sh` uses |
 | `src/memory.rs` | slows the memory down in sleep |
 | `src/theme.rs` | the five color themes |
 | `src/bin/display.rs`, `touch.rs`, `clock.rs`, `wifi.rs` | the drivers on the phone |
@@ -271,6 +288,9 @@ The time goes into the phone's clock chip, so it stays without Wi-Fi.
 Move the map with a finger, zoom with two fingers or with - and +. It needs Wi-Fi and the time. The map comes from OpenStreetMap
 ([policy for its tiles](https://operations.osmfoundation.org/policies/vector/)).
 
+"GPS" switches the receiver on and brings the map to where you are. The first time can take some minutes, and it needs the open sky.
+It is off again when you leave the map or the phone sleeps.
+
 The search asks [Photon](https://photon.komoot.io), a free service of Komoot with OpenStreetMap's data; it sees what you search for. Heavy use
 is not allowed. Other servers: Settings > Map servers; an empty field brings the usual one back. A server like Nominatim works too, but
 read [the policy of OpenStreetMap's own](https://operations.osmfoundation.org/policies/nominatim/) first.
@@ -278,6 +298,15 @@ read [the policy of OpenStreetMap's own](https://operations.osmfoundation.org/po
 Which certificates are trusted comes from Mozilla's list. Building never downloads it. To update it (a few times a year is enough), then build again:
 
     python3 tools/roots.py
+
+## Calls and messages
+Settings > Mobile network > Turn on, with the cellular switch on. If the SIM card has a PIN, type it in Phone. A call shows over everything else and wakes the
+phone, also from suspend; the modem therefore needs power in sleep too. In a call "Loud" is the loudspeaker. Messages are SMS only: for one with
+pictures (MMS) there is only a note. **Not tried on a real phone yet, so do not rely on it for emergency calls.**
+
+## Camera
+"Take" makes a photo, a tap on the picture focuses the rear camera, "Turn" changes to the other camera, and "Photos" shows what is saved: QOI files in
+Files > Pictures. The camera switch must be on. It works on a real phone, with about 6 pictures a second on the screen; the rear camera sometimes takes a few seconds to start.
 
 ## Wi-Fi firmware
 The Wi-Fi chip needs closed firmware from its maker. It is not part of this project: the Wi-Fi driver reads

@@ -4,16 +4,22 @@
 #![no_std]
 #![no_main]
 
+mod camera;
+mod home;
 mod keyboard;
 mod lock;
 mod map;
 mod remote;
 mod paint;
+mod phone;
 mod text;
 mod view;
 
 use core::mem::take;
+use camera::Camera;
 use keyboard::{Change, Field, Form, Key};
+use home::Lifted;
+use view::APPS;
 use l5os::battery;
 use l5os::date::Date;
 use l5os::fs::{Part, FORBIDDEN, NAME};
@@ -25,9 +31,10 @@ use l5os::theme::{self, THEMES};
 use l5os::scan::Network;
 use l5os::wifi::{Private, Target, MARK, NETWORKS};
 use l5os::wpa::{self, Security};
-use l5os::{control, log, pd, println, rt, store, wifi};
+use l5os::{control, log, modem, pd, println, rt, store, wifi};
 use map::Map;
 use lock::{Lock, Step, DIGITS};
+use phone::Phone;
 use paint::{CANVAS, DRAWING};
 use text::{List, Text};
 
@@ -39,11 +46,15 @@ const POWER_BUTTON: usize = 4;
 const POWER_MENU: usize = 5; // a long press, and what was chosen
 const MAPS: usize = 7;
 const USB: usize = 9;
+const GPS: usize = 10;
+const CAMERA: usize = 11;
+const MODEM: usize = 12;
 const DAY: usize = 86_400; // seconds
 
 // The lists, by their place in `Gui::lists`.
 const CONTACTS: usize = 0; // first line name, second line number
 const EVENTS: usize = 1; // each starts with its date, see `day_prefix`
+const MESSAGES: usize = 2; // see `phone::Message`
 
 // The folders. The last one is not on the disk: it shows the apps.
 const FOLDERS: [&str; 6] = ["Documents", "Pictures", "Personal", "Archive", "Config", "Applications"];
@@ -56,6 +67,7 @@ const APPLICATIONS: u8 = 5;
 // Files that belong to one app, in any folder. All others are drawings or notes.
 const CONTACTS_FILE: &str = "Contacts";
 const CALENDAR_FILE: &str = "Calendar";
+const MESSAGES_FILE: &str = "Messages";
 const SETTINGS_FILE: &str = "Settings";
 const MAPS_FILE: &str = "Maps";
 
@@ -66,17 +78,17 @@ const BRIGHTEST: u8 = 255;
 const MENU: usize = 4; // the picture that is behind the menu
 
 const NOTE_MAX: usize = 480;
-const NUMBER_MAX: usize = 14;
+const NUMBER_MAX: usize = 15;
 
 /// The app that a file name belongs to.
 fn owner(name: Name) -> Option<Screen> {
-    let own = [(CONTACTS_FILE, Screen::List(CONTACTS)), (CALENDAR_FILE, Screen::Calendar), (SETTINGS_FILE, Screen::Settings), (MAPS_FILE, Screen::Map)];
+    let own = [(CONTACTS_FILE, Screen::List(CONTACTS)), (CALENDAR_FILE, Screen::Calendar), (MESSAGES_FILE, Screen::List(MESSAGES)), (SETTINGS_FILE, Screen::Settings), (MAPS_FILE, Screen::Map)];
     own.into_iter().find(|(own, _)| own.eq_ignore_ascii_case(name.as_str())).map(|(_, app)| app)
 }
 
 /// The app that opens a file.
 fn app_for(file: &File) -> Screen {
-    let other = if file.size as usize == DRAWING { Screen::Drawings } else { Screen::Notes };
+    let other = if camera::is_photo(file.name.as_str()) { Screen::Photo } else if file.size as usize == DRAWING { Screen::Drawings } else { Screen::Notes };
     owner(file.name).unwrap_or(other)
 }
 
@@ -99,11 +111,14 @@ enum Screen {
     PartSize, // for it, or for a new one
     Calendar,
     Phone,
-    Call,
+    Message,
+    Modem, // its settings
     Drawings,
     Draw,
     Map,
     Places, // that were found
+    Camera,
+    Photo,
     Settings,
     Wifi,
     Time,
@@ -139,6 +154,12 @@ enum Action {
     Dial(u8),
     Erase,
     Call,
+    Answer,
+    HangUp,
+    Tone(u8),
+    Speaker,
+    Write, // a message
+    Modem,
     Ink(usize),
     Clear,
     Part(usize),
@@ -157,6 +178,7 @@ enum Action {
     EraseDigit,
     Limit(u8),
     Slow(bool),
+    DeepSleep,
     Join(usize),
     Forget,
     Names([u8; 4]), // the server for names
@@ -167,7 +189,12 @@ enum Action {
     CloseMenu,
     Zoom(bool), // in, or out
     Find,
+    Locate,
     Place(usize),
+    Take,
+    Turn, // the other camera
+    Photos,
+    Leaf(i32), // to an older or newer photo
     Servers,
 }
 
@@ -187,6 +214,9 @@ struct Settings {
     names: [u8; 4], // the server for names, or zeros for the network's
     private: Private,
     mark: [u8; MARK], // see wifi.rs
+    failed: u8, // suspends since the last one that woke
+    modem: bool,
+    order: [u8; APPS.len()], // of the tiles, see home.rs
 }
 
 impl Settings {
@@ -205,11 +235,15 @@ impl Settings {
         names: [0; 4],
         private: Private::Fixed,
         mark: [0; MARK],
+        failed: 0,
+        modem: false,
+        order: [0; APPS.len()],
     };
     /// The bytes in the file: Wi-Fi, 12 hours, 8 of `adjust`, USB, brightness, theme, passcode on, passcode,
     /// charge limit, slowly, time zone (100 is UTC), network (see `Target`), its name and secret,
-    /// server for names, which address (see `Private`), mark.
-    const SIZE: usize = Settings::NAMES + 5 + MARK;
+    /// server for names, which address (see `Private`), mark, failed suspends, modem, order of the apps.
+    const SIZE: usize = Settings::FAILED + 2 + APPS.len();
+    const FAILED: usize = Settings::NAMES + 5 + MARK;
     const NAMES: usize = 18 + DIGITS + 32 + wifi::SECRET;
 
     fn from_file(data: &[u8]) -> Settings {
@@ -228,6 +262,9 @@ impl Settings {
             names: core::array::from_fn(|i| data[Settings::NAMES + i]),
             private: Private::from(data[Settings::NAMES + 4]),
             mark: core::array::from_fn(|i| data[Settings::NAMES + 5 + i]),
+            failed: data[Settings::FAILED],
+            modem: data[Settings::FAILED + 1] != 0,
+            order: core::array::from_fn(|i| data[Settings::FAILED + 2 + i]),
         }
     }
 
@@ -241,7 +278,9 @@ impl Settings {
         data[20] = self.zone.map_or(0, |zone| (zone as i32 + 100) as u8);
         data[Settings::NAMES..Settings::NAMES + 4].copy_from_slice(&self.names);
         data[Settings::NAMES + 4] = self.private as u8;
-        data[Settings::NAMES + 5..Settings::SIZE].copy_from_slice(&self.mark);
+        data[Settings::NAMES + 5..Settings::FAILED].copy_from_slice(&self.mark);
+        data[Settings::FAILED..Settings::FAILED + 2].copy_from_slice(&[self.failed, self.modem as u8]);
+        data[Settings::FAILED + 2..Settings::SIZE].copy_from_slice(&self.order);
         if let Some(network) = &self.network {
             data[21] = network.kind();
             data[22..54].copy_from_slice(&network.name);
@@ -263,6 +302,7 @@ enum Subject {
     Address, // to search for
     Servers, // for maps
     Names, // the server for names
+    Message,
 }
 
 struct Gui {
@@ -270,7 +310,8 @@ struct Gui {
     message: &'static str,
     now: Option<usize>, // local time in seconds since 1970
     pressed: Option<(Rect, Action)>,
-    lists: [List; 2],
+    lifted: Option<Lifted>, // a tile of the home screen
+    lists: [List; 3],
     list: usize, // the list and item (None: a new one) being used
     item: Option<usize>,
     page: usize,
@@ -282,7 +323,7 @@ struct Gui {
     month: Date, // its first day
     day: Date,
     number: Text,
-    call_start: Option<usize>,
+    phone: Phone,
     ink: usize,
     pen: Option<(i32, i32)>,
     sliding: bool, // a finger moves the brightness
@@ -297,6 +338,7 @@ struct Gui {
     menu: bool, // over everything else: restart or switch off
     lock: Lock,
     map: Map,
+    camera: Camera,
     part: Option<usize>, // None: a new one
     space: Part, // where it may be
     wanted: u32, // its blocks
@@ -335,14 +377,24 @@ impl Gui {
         if self.screen == Screen::Map && screen != Screen::Map {
             self.close_map();
         }
+        if screen != Screen::Camera {
+            self.close_camera();
+        }
         (self.form, self.page) = (None, 0);
         match screen {
-            Screen::List(list) => self.list = list,
+            Screen::List(list) => {
+                self.list = list;
+                if list == MESSAGES {
+                    self.phone.unread = 0;
+                }
+            }
+            Screen::Phone => self.phone.missed = 0,
             // Coming back from a day keeps the month.
             Screen::Calendar if self.screen != Screen::List(EVENTS) => {
                 self.month = self.today().unwrap_or(self.month).add_months(0);
             }
             Screen::Map => self.map.wish(),
+            Screen::Camera => self.open_camera(),
             Screen::Wifi => {
                 self.networks = [None; NETWORKS];
                 self.list_networks();
@@ -427,6 +479,10 @@ impl Gui {
                 self.item = Some(i);
                 self.open(Screen::Contact);
             }
+            Action::Item(i) if self.list == MESSAGES => {
+                self.item = Some(i);
+                self.open(Screen::Message);
+            }
             Action::Item(i) => self.edit_item(Some(i)),
             Action::Note(i) => {
                 self.file = store::file(i).name;
@@ -440,6 +496,7 @@ impl Gui {
                 self.file = Name::NONE;
                 self.edit_note(Screen::Notes);
             }
+            Action::New if self.list == MESSAGES => self.write_message("", "", Screen::List(MESSAGES)),
             Action::New => self.edit_item(None),
             Action::More => {
                 self.page = if self.row_count() > (self.page + 1) * self.page_rows() { self.page + 1 } else { 0 };
@@ -463,6 +520,7 @@ impl Gui {
             Action::OpenFile => match self.current().map(app_for) {
                 None | Some(Screen::Notes) => self.edit_note(self.folder()),
                 Some(Screen::Drawings) => self.edit_drawing(self.folder()),
+                Some(Screen::Photo) => self.open_photo(self.file, self.folder()),
                 Some(app) => self.open(app),
             },
             Action::MoveTo(folder) => {
@@ -497,13 +555,29 @@ impl Gui {
                 self.draw_number();
             }
             Action::Call => {
-                if let (Screen::Contact, Some(i)) = (self.screen, self.item) {
-                    self.number = Text::new(format_args!("{}", self.lists[CONTACTS].items()[i].line(1)));
+                let item = self.item.and_then(|i| self.lists[self.list].items().get(i).copied()).unwrap_or(Text::EMPTY);
+                match self.screen {
+                    Screen::Contact => self.call(item.line(1)),
+                    Screen::Message => self.call(phone::Message::new(&item).number),
+                    _ => self.call_or_unlock(),
                 }
-                if !self.number.is_blank() {
-                    self.call_start = self.now;
-                    self.open(Screen::Call);
+            }
+            Action::Answer => self.answer(),
+            Action::HangUp => self.hang_up(),
+            Action::Tone(digit) => self.tone(digit),
+            Action::Speaker => self.speaker(!l5os::modem::shared().speaker()),
+            Action::Write => {
+                let Some(item) = self.item.and_then(|i| self.lists[self.list].items().get(i).copied()) else { return };
+                if self.screen == Screen::Contact {
+                    return self.write_message(item.line(1), "", Screen::Contact);
                 }
+                // One that was not sent is there again.
+                let message = phone::Message::new(&item);
+                self.write_message(message.number, if message.kind == b'x' { message.text } else { "" }, Screen::List(MESSAGES));
+            }
+            Action::Modem => {
+                self.settings.modem = !self.settings.modem;
+                self.change_settings();
             }
             Action::Ink(i) => {
                 self.ink = i;
@@ -566,6 +640,10 @@ impl Gui {
                 self.settings.limit = limit;
                 self.change_settings();
             }
+            Action::DeepSleep => {
+                self.settings.failed = 0;
+                self.change_settings();
+            }
             Action::Slow(slow) => {
                 self.settings.slow = slow;
                 self.change_settings();
@@ -593,6 +671,11 @@ impl Gui {
             Action::SwitchOff(what) => self.switch_off(what),
             Action::CloseMenu => self.close_menu(),
             Action::Zoom(closer) => self.zoom(if closer { 2.0 } else { 0.5 }),
+            Action::Locate => self.locate(),
+            Action::Take => self.take_photo(),
+            Action::Turn => self.turn_camera(),
+            Action::Photos => self.open_photos(),
+            Action::Leaf(step) => self.turn_page(step),
             Action::Find => self.edit(Subject::Address, Screen::Map, [Field::new("Address or place", 2, 80, ""), Field::NONE]),
             Action::Place(i) => self.go_to(i),
             Action::Servers => self.edit_servers(),
@@ -722,6 +805,9 @@ impl Gui {
             }
             return self.join(&secret);
         }
+        if self.subject == Subject::Message {
+            return self.send_message();
+        }
         let Some(form) = &self.form else { return };
         if self.subject == Subject::Address {
             let question = Text::new(format_args!("{}", form.text(0).trim()));
@@ -779,7 +865,7 @@ impl Gui {
                 }
                 renamed
             }
-            Subject::Password | Subject::Address | Subject::Servers | Subject::Names => return,
+            Subject::Password | Subject::Address | Subject::Servers | Subject::Names | Subject::Message => return,
         };
         self.report(saved);
         if saved { self.open(self.back) } else { self.draw_all() }
@@ -803,10 +889,11 @@ impl Gui {
 
     /// Delete the contact, event or file being used.
     fn delete(&mut self) {
-        let is_item = self.screen == Screen::Contact || self.screen == Screen::Edit && self.subject == Subject::Item;
+        let is_item = matches!(self.screen, Screen::Contact | Screen::Message) || self.screen == Screen::Edit && self.subject == Subject::Item;
         let next = match self.screen {
-            Screen::Edit | Screen::Draw => self.back,
+            Screen::Edit | Screen::Draw | Screen::Photo => self.back,
             Screen::Contact => Screen::List(CONTACTS),
+            Screen::Message => Screen::List(MESSAGES),
             _ => self.folder(),
         };
         let deleted = if is_item { self.change_list(None) } else { store::delete(self.file.as_str()) };
@@ -841,7 +928,7 @@ impl Gui {
 
     /// Read again what the apps keep in memory.
     fn load_data(&mut self) {
-        self.lists = [CONTACTS_FILE, CALENDAR_FILE].map(List::open);
+        self.lists = [CONTACTS_FILE, CALENDAR_FILE, MESSAGES_FILE].map(List::open);
         self.settings = match store::load(SETTINGS_FILE) {
             // Older versions wrote fewer bytes.
             Some(size @ 10..=Settings::SIZE) => {
@@ -883,6 +970,9 @@ impl Gui {
         if wifi::shared().wanted() != self.settings.wifi {
             wifi::shared().set_wanted(self.settings.wifi);
             rt::notify(WIFI);
+        }
+        if modem::shared().set_wish(self.modem_wish()) {
+            rt::notify(MODEM);
         }
         if log::shared().wanted() != self.settings.usb {
             log::shared().set_wanted(self.settings.usb);
@@ -934,13 +1024,19 @@ impl Gui {
         if self.lock.is_asleep() {
             self.power_button();
         }
-        if !self.menu {
+        if !self.is_covered() {
             (self.pressed, self.pen, self.sliding) = (None, None, false);
+            self.drop_tile();
             self.drop_lock();
             copy(0, MENU);
             self.menu = true;
             self.draw_menu();
         }
+    }
+
+    /// The menu or a call is over everything else.
+    fn is_covered(&self) -> bool {
+        self.menu || self.phone.shown
     }
 
     fn close_menu(&mut self) {
@@ -966,9 +1062,14 @@ impl Gui {
     /// Keep the settings when leaving their screen.
     fn save_settings(&mut self) {
         if take(&mut self.unsaved) {
-            self.settings.to_file(store::buffer());
-            self.report(store::save(SETTINGS_FILE, CONFIG, Settings::SIZE));
+            let saved = self.write_settings();
+            self.report(saved);
         }
+    }
+
+    fn write_settings(&self) -> bool {
+        self.settings.to_file(store::buffer());
+        store::save(SETTINGS_FILE, CONFIG, Settings::SIZE)
     }
 
     fn report(&mut self, saved: bool) {
@@ -1005,15 +1106,23 @@ impl Gui {
         }
     }
 
-    /// A key that deletes one letter deletes all of them when it is held.
-    fn hold_to_erase(&mut self, action: Action) {
+    /// Wait until the finger that is down here has stayed for a while. False if it went away.
+    fn is_held(&mut self, x: i32, y: i32) -> bool {
         const HELD: u64 = 600_000; // microseconds
+        const NEAR: i32 = 40; // a finger never lies quite still
         let end = rt::now_us() + HELD;
         while rt::now_us() < end {
-            if let Some(t) = next_touch().filter(|t| t.kind == Kind::Up) {
-                return self.touch(t);
+            let Some(t) = next_touch() else { continue };
+            if t.kind != Kind::Move || (t.x - x).abs().max((t.y - y).abs()) > NEAR {
+                self.touch(t);
+                return false;
             }
         }
+        true
+    }
+
+    /// A key that deletes one letter deletes all of them when it is held.
+    fn erase_all(&mut self, action: Action) {
         match action {
             Action::Erase => {
                 self.number = Text::EMPTY;
@@ -1037,8 +1146,11 @@ impl Gui {
     }
 
     fn touch(&mut self, t: Touch) {
-        if self.screen == Screen::Map && !self.menu && self.pressed.is_none() && (t.kind != Kind::Down || map::AREA.contains(t.x, t.y)) {
+        if self.screen == Screen::Map && !self.is_covered() && self.pressed.is_none() && (t.kind != Kind::Down || map::AREA.contains(t.x, t.y)) {
             return self.map_touch(t);
+        }
+        if self.screen == Screen::Photo && !self.is_covered() && self.pressed.is_none() && (t.kind != Kind::Down || camera::AREA.contains(t.x, t.y)) {
+            return self.photo_touch(t.kind, t.x, t.y);
         }
         match t.kind {
             Kind::Down => {
@@ -1049,19 +1161,27 @@ impl Gui {
                     }
                 });
                 self.pressed = hit;
-                if self.menu && hit.is_none() {
+                if self.is_covered() && hit.is_none() {
                     return;
                 }
                 if let Some((rect, action)) = hit {
                     self.draw_button(rect, true);
                     if matches!(action, Action::Erase | Action::EraseDigit | Action::Key(Key::Delete)) {
-                        self.hold_to_erase(action);
+                        if self.is_held(t.x, t.y) {
+                            self.erase_all(action);
+                        }
+                    } else if let (Screen::Home, false, Action::Open(app)) = (self.screen, self.is_covered(), action) {
+                        if self.is_held(t.x, t.y) {
+                            self.lift(app, t.x, t.y);
+                        }
                     }
                 } else if self.screen == Screen::Draw && CANVAS.contains(t.x, t.y) {
                     if take(&mut self.sure) {
                         self.draw_buttons();
                     }
                     self.paint(t.x, t.y);
+                } else if self.screen == Screen::Camera && camera::AREA.contains(t.x, t.y) {
+                    l5os::camera::shared().focus();
                 } else if self.screen == Screen::Locked {
                     self.hold(t.y);
                 } else if self.screen == Screen::Brightness && view::SLIDER.contains(t.x, t.y) {
@@ -1069,8 +1189,10 @@ impl Gui {
                     self.slide(t.x);
                 }
             }
-            Kind::Move if self.screen == Screen::Locked && !self.menu => self.push(t.y),
-            Kind::Up if self.screen == Screen::Locked && !self.menu => self.let_go(),
+            Kind::Move if self.screen == Screen::Locked && !self.is_covered() => self.push(t.y),
+            Kind::Up if self.screen == Screen::Locked && !self.is_covered() => self.let_go(),
+            Kind::Move if self.lifted.is_some() => self.move_tile(t.x, t.y),
+            Kind::Up if self.lifted.is_some() => self.drop_tile(),
             Kind::Move if self.sliding => self.slide(t.x),
             Kind::Move if self.pen.is_some() => self.paint(t.x, t.y),
             Kind::Move => {}
@@ -1104,7 +1226,7 @@ impl Gui {
         }
         let passed = |seconds| before.map(|t| t / seconds) != self.now.map(|t| t / seconds);
         match self.screen {
-            Screen::Clock | Screen::Call | Screen::Time => self.draw_time(),
+            Screen::Clock | Screen::Time => self.draw_time(),
             Screen::Home if passed(60) => self.draw_time(),
             Screen::Locked if (passed(60) || changed) && !self.lock.is_held() => self.show_lock(),
             Screen::Battery => self.draw_battery(),
@@ -1114,8 +1236,10 @@ impl Gui {
             // It may try again now.
             Screen::Map => {
                 self.map_news();
+                self.follow_place();
                 rt::notify(MAPS);
             }
+            Screen::Camera => rt::notify(CAMERA), // it checks that pictures come
             _ => {}
         }
     }
@@ -1128,7 +1252,8 @@ fn init() -> Gui {
         message: "",
         now: None,
         pressed: None,
-        lists: [List::EMPTY; 2],
+        lifted: None,
+        lists: [List::EMPTY; 3],
         list: CONTACTS,
         item: None,
         page: 0,
@@ -1140,7 +1265,7 @@ fn init() -> Gui {
         month: start,
         day: start,
         number: Text::EMPTY,
-        call_start: None,
+        phone: Phone::NEW,
         settings: Settings::DEFAULT,
         ink: 0,
         pen: None,
@@ -1155,6 +1280,7 @@ fn init() -> Gui {
         menu: false,
         lock: Lock::NEW,
         map: Map::NEW,
+        camera: Camera::NEW,
         part: None,
         space: Part::default(),
         wanted: 0,
@@ -1177,6 +1303,9 @@ fn notified(gui: &mut Gui, ch: usize) {
     if ch == WIFI {
         gui.sync();
     }
+    if ch == MODEM {
+        gui.phone_news();
+    }
     if ch == POWER_BUTTON {
         gui.close_menu();
         gui.power_button();
@@ -1186,12 +1315,17 @@ fn notified(gui: &mut Gui, ch: usize) {
     }
     if gui.lock.is_asleep() {
         while next_touch().is_some() {} // too late
+        if ch == CLOCK {
+            gui.take_message(); // if it could not be saved before
+            gui.wait_to_suspend();
+        }
         return;
     }
-    if ch == CLOCK && !gui.menu {
-        gui.tick();
+    if ch == CLOCK {
+        gui.take_message();
+        if gui.phone.shown { gui.draw_call_time() } else if !gui.menu { gui.tick() }
     }
-    if gui.menu {
+    if gui.is_covered() {
         // Nothing is drawn below it.
     } else if ch == WIFI && matches!(gui.screen, Screen::Wifi | Screen::Network | Screen::WifiOptions) {
         gui.list_networks();
@@ -1200,12 +1334,15 @@ fn notified(gui: &mut Gui, ch: usize) {
         gui.draw_all();
     } else if ch == MAPS {
         gui.map_news();
+    } else if ch == CAMERA {
+        gui.camera_news();
     }
     while let Some(t) = next_touch() {
         gui.touch(t);
     }
     gui.follow();
     gui.follow_map();
+    gui.follow_tile();
 }
 
 pd!(init, notified);

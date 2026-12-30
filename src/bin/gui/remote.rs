@@ -5,7 +5,7 @@ use crate::{Action, Gui, Screen};
 use core::fmt::Write;
 use l5os::control::Answer;
 use l5os::rt::RESTART;
-use l5os::{battery, rt, wifi};
+use l5os::{battery, modem, rt, wifi};
 
 impl Gui {
     pub fn command(&mut self, id: u32, what: &str) {
@@ -25,8 +25,13 @@ impl Gui {
                 self.open_menu();
                 true
             }
-            ("type", text) if !self.lock.is_asleep() && !self.menu => {
+            ("type", text) if !self.lock.is_asleep() && !self.is_covered() => {
                 text.bytes().all(|letter| self.type_letter(letter))
+            }
+            ("suspend", trials) => {
+                self.close_menu();
+                self.ask_suspend(trials.parse().unwrap_or(0));
+                true
             }
             ("restart", _) => {
                 answer.done(true);
@@ -58,12 +63,13 @@ impl Gui {
     /// Files, contacts and networks have a place, but no name.
     fn describe(&self, to: &mut Answer) {
         let _ = writeln!(to, "up {} s", rt::now_us() / 1_000_000);
-        let _ = writeln!(to, "screen {:?}{}", self.screen, if self.menu { " under the menu" } else { "" });
+        let _ = writeln!(to, "screen {:?}{}", self.screen, if self.menu { " under the menu" } else if self.phone.shown { " under a call" } else { "" });
         let _ = writeln!(to, "asleep {}", self.lock.is_asleep());
         let _ = writeln!(to, "locked {}", self.is_locked());
         let (percent, plugged) = battery::shared().get().map_or((0, false), |b| (b.percent, b.plugged()));
         let _ = writeln!(to, "battery {percent} %, cable {plugged}");
         let _ = writeln!(to, "wifi {:?}", wifi::shared().link().0);
+        let _ = writeln!(to, "modem {:?}, call {:?}", modem::shared().state(), modem::shared().call());
         if !self.message.is_empty() {
             let _ = writeln!(to, "message {}", self.message);
         }

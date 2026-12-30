@@ -5,7 +5,7 @@ use core::fmt;
 use l5os::store;
 
 const LENGTH: usize = 500;
-const ITEMS: usize = 32;
+pub const ITEMS: usize = 100;
 
 /// ASCII text with a fixed maximum length; what does not fit is dropped.
 /// Unused bytes are always 0, so texts sort alphabetically.

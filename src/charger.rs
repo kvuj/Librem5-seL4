@@ -42,6 +42,19 @@ pub fn device_only(now: [u8; ROLES]) -> Option<[u8; ROLES]> {
     (now[0] as usize == ROLES - 1 && new != now).then_some(new)
 }
 
+/// What the USB-C chip has to be told, from the first letter of its mode and its start flags (0x2d). It can start from the
+/// cable's power, and then loses it with the cable, unless it is told to take the phone's. If it did not get
+/// its firmware when it started, it notices no cable at all: then it has to start again.
+/// Sources: tipd/core.c in Linux (`DBfg`, `GAID`), TI SLVUAN1A.
+pub fn usb_c_needs(mode: u8, flags: u8) -> Option<&'static [u8; 4]> {
+    const FROM_CABLE: u8 = 1 << 2;
+    match mode {
+        b'B' => Some(b"GAID"),
+        b'A' if flags & FROM_CABLE != 0 => Some(b"DBfg"),
+        _ => None,
+    }
+}
+
 /// Has the phone the wrong part? `status`: the chip's register 0x1a.
 pub fn is_reversed(status: u8) -> bool {
     const PLUG: u8 = 1;

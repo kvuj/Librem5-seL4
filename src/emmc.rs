@@ -59,12 +59,21 @@ impl<H: Host> Emmc<H> {
         Ok(())
     }
 
-    /// Returns once the chip has stored the data: its cache is off after a reset.
+    /// Returns once the chip has stored the data: its cache is off after a reset. The data is read back, because
+    /// the controller can lose some on the way without an error.
     pub fn write(&mut self, mut block: u32, data: &[u8]) -> Result<(), Error> {
+        let mut copy = [0; 32 * BLOCK];
         for part in data.chunks(MOST * BLOCK) {
             let count = self.announce(block, part.len())?;
             accepted(self.host.data(25, block, BLOCK, Data::Write(part))?)?;
             self.settle()?;
+            for (i, piece) in part.chunks(copy.len()).enumerate() {
+                let copy = &mut copy[..piece.len()];
+                self.read(block + i as u32 * 32, copy)?;
+                if copy != piece {
+                    return Err(Error::Damaged);
+                }
+            }
             block += count;
         }
         Ok(())
@@ -154,15 +163,6 @@ pub fn replace<H: Host>(emmc: &mut Emmc<H>, system: &[u8], size: u32, sum: u32) 
     let old = layout(&first, emmc.blocks).ok_or("the storage has no system of ours")?;
     let place = free_place(&old, size).ok_or("it is too large")?;
     emmc.write(place, system).map_err(|_| STORAGE)?;
-
-    let mut copy = [0; 32 * BLOCK];
-    for (i, part) in system.chunks(copy.len()).enumerate() {
-        let copy = &mut copy[..part.len()];
-        emmc.read(place + i as u32 * 32, copy).map_err(|_| STORAGE)?;
-        if copy != part {
-            return Err("the storage has something else than was written");
-        }
-    }
     for (at, word) in [(408, place), (412, size), (416, sum)] {
         first[at..at + 4].copy_from_slice(&word.to_le_bytes());
     }

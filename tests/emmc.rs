@@ -26,6 +26,8 @@ struct Chip {
     fail_with: Option<Result<u32, Error>>,
     small: bool,
     never_ready: bool,
+    loses: Option<usize>, // this word of each block written does not reach the controller's buffer
+    buffer: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -36,6 +38,16 @@ impl Chip {
     fn fault(&mut self) -> Option<Result<u32, Error>> {
         self.calls += 1;
         if self.calls == self.fail_at { self.fail_with } else { None }
+    }
+    /// As on the phone after suspends: where a word is lost, the buffer still has the one of the block before.
+    fn receive(&mut self, at: usize, data: &[u8]) {
+        self.buffer.resize(BLOCK, 0);
+        for (i, block) in data.chunks(BLOCK).enumerate() {
+            for (n, word) in block.chunks(4).enumerate().filter(|(n, _)| self.loses != Some(*n)) {
+                self.buffer[n * 4..][..4].copy_from_slice(word);
+            }
+            self.disk[at + i * BLOCK..][..BLOCK].copy_from_slice(&self.buffer);
+        }
     }
     fn status(&self) -> u32 {
         self.state << 9 | ((self.state == 4) as u32) << 8
@@ -48,7 +60,7 @@ impl Host for Sim {
         if let Some(fault) = c.fault() { return fault; }
         let status = c.status();
         match (index, reply) {
-            (0, Reply::None) => { let disk = std::mem::take(&mut c.disk); *c = Chip { disk, calls: c.calls, fail_at: c.fail_at, fail_with: c.fail_with, small: c.small, never_ready: c.never_ready, ..Chip::default() }; Ok(0) }
+            (0, Reply::None) => { let disk = std::mem::take(&mut c.disk); *c = Chip { disk, calls: c.calls, fail_at: c.fail_at, fail_with: c.fail_with, small: c.small, never_ready: c.never_ready, loses: c.loses, buffer: std::mem::take(&mut c.buffer), ..Chip::default() }; Ok(0) }
             (1, Reply::Unchecked) => {
                 assert!(c.state == 0 && arg == 0x40ff_8080);
                 c.asked += 1;
@@ -85,7 +97,7 @@ impl Host for Sim {
         match (index, data) {
             (8, Data::Read(buf)) => { buf.fill(0); buf[212..216].copy_from_slice(&((c.disk.len() / BLOCK) as u32).to_le_bytes()); }
             (18, Data::Read(buf)) => { assert_eq!(c.count as usize * BLOCK, buf.len()); buf.copy_from_slice(&c.disk[at..at + buf.len()]); c.count = 0; }
-            (25, Data::Write(buf)) => { assert_eq!(c.count as usize * BLOCK, buf.len()); c.disk[at..at + buf.len()].copy_from_slice(buf); c.count = 0; c.state = 7; c.busy = 3; }
+            (25, Data::Write(buf)) => { assert_eq!(c.count as usize * BLOCK, buf.len()); c.receive(at, buf); c.count = 0; c.state = 7; c.busy = 3; }
             _ => panic!("not expected: data command {index}"),
         }
         Ok(status)
@@ -150,6 +162,31 @@ fn a_fault_at_any_moment_is_reported() {
             assert!(work(&sim).is_err(), "call {fail_at} of {calls}: {fault:?} was not noticed");
         }
     }
+}
+
+#[test]
+fn a_lost_word_is_noticed() {
+    for count in [1, 31, 33, 128, 129, 300] {
+        for word in [0, 63, 127] {
+            let sim = chip();
+            let mut emmc = Emmc::start(sim.clone()).unwrap();
+            sim.0.borrow_mut().loses = Some(word);
+            let data: Vec<u8> = (0..count * BLOCK).map(|i| (i / 4 % 251) as u8 + 1).collect();
+            assert_eq!(emmc.write(10, &data), Err(Error::Damaged), "{count} blocks without word {word}");
+            sim.0.borrow_mut().loses = None;
+            assert_eq!(emmc.write(10, &data), Ok(()));
+        }
+    }
+}
+
+#[test]
+fn an_update_with_lost_words_is_not_used() {
+    let (system, sum) = filled(150_000, 1);
+    let (sim, old) = installed(300_000);
+    sim.0.borrow_mut().loses = Some(77);
+    let mut emmc = Emmc::start(sim.clone()).unwrap();
+    assert!(replace(&mut emmc, &system, 150_000, sum).is_err());
+    assert!(started(&sim).1 == old);
 }
 
 #[test]
@@ -270,7 +307,7 @@ fn an_update_may_stop_at_any_moment() {
         work(&sim).unwrap();
         assert!(started(&sim).1 == system[..150_000]);
     }
-    assert!(old_ones > 20 && new_ones < 7, "{old_ones} {new_ones}"); // only while the chip finishes the last block
+    assert!(old_ones > 20 && new_ones < 10, "{old_ones} {new_ones}"); // only while the chip finishes the last block, and it is read back
 }
 
 #[test]

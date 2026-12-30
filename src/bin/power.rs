@@ -45,6 +45,7 @@ struct Measuring {
 
 /// How it was when the phone fell asleep.
 struct Sleep {
+    suspended: u32,
     time: u64,
     seconds: u32,
     percent: i16,
@@ -115,9 +116,10 @@ impl Power {
             shared().set_slept(self.slept.0 / self.slept.1);
         }
         let cable = cable as u32;
-        shared().set(Some(Battery { percent, state, charge, millivolts, milliamperes, celsius, cable }));
+        let left = gauge(5)? as u16 as u32 * 5000 / microohms();
+        shared().set(Some(Battery { percent, state, charge, millivolts, milliamperes, celsius, cable, left }));
         if changed || self.seconds % 60 == 0 {
-            println!("power: battery {percent} %, {millivolts} mV, {milliamperes} mA, {celsius} C, {state:?}, allowed {charge:?}, cable {cable} mA, {r:02x?}");
+            println!("power: battery {percent} %, {left} mAh, {millivolts} mV, {milliamperes} mA, {celsius} C, {state:?}, allowed {charge:?}, cable {cable} mA, {r:02x?}");
         }
         Ok(())
     }
@@ -183,14 +185,14 @@ impl Power {
         let now_asleep = shared().is_asleep();
         let Some(start) = &self.asleep else {
             if now_asleep {
-                self.asleep = Some(Sleep { time: now_us(), seconds: self.seconds, percent: gauge(6)? >> 8, charge: gauge(5)?, work: work() });
+                self.asleep = Some(Sleep { time: time(), suspended: shared().suspended(), seconds: self.seconds, percent: gauge(6)? >> 8, charge: gauge(5)?, work: work() });
             }
             return Ok(());
         };
         if now_asleep && (self.seconds == start.seconds || (self.seconds - start.seconds) % 600 != 0) {
             return Ok(());
         }
-        let time = (now_us() - start.time).max(1);
+        let time = (time() - start.time).max(1);
         // The gauge counts in 5 microvolt hours over the resistor.
         let used = (start.charge as i32 - gauge(5)? as i32) * 5000 / microohms() as i32;
         let mut line = control::Buffer::<300>::new();
@@ -204,10 +206,19 @@ impl Power {
         }
         println!("power: {}", line.as_str());
         if !now_asleep {
+            // Nobody measures the current in suspend. The charge tells it, if it was long enough.
+            if shared().suspended() != start.suspended && time > 600_000_000 && used > 0 {
+                shared().set_slept((used as u64 * 3_600_000_000 / time) as u32);
+            }
             self.asleep = None;
         }
         Ok(())
     }
+}
+
+/// Microseconds, with those in suspend.
+fn time() -> u64 {
+    now_us() + shared().suspended() as u64 * 1_000_000
 }
 
 /// The resistor for measuring the current.
@@ -280,4 +291,9 @@ fn notified(power: &mut Power, ch: usize) {
     power.seconds += 1;
 }
 
-pd!(init, notified);
+/// The camera program has something for its sensor and its lens, on the same bus.
+fn called(_: &mut Power, message: [usize; 3]) -> usize {
+    I2C4.serve(&[0x2d, 0x0c], message)
+}
+
+pd!(init, notified, called);

@@ -2,12 +2,12 @@
 """Boot the system in QEMU, tap through every screen and check the pixels.
 Then cut the power, start again and check that the saved files are back.
 Uses only the Python standard library. Screenshots go to build/qemu/."""
-import json, os, socket, struct, subprocess, sys, tempfile, time
+import json, os, re, socket, struct, subprocess, sys, tempfile, time
 
 os.chdir(os.path.dirname(os.path.abspath(__file__)) + "/..")
 OUT = os.path.abspath("build/qemu")
 W, H = 720, 1440
-PARTS = ["main", "partitions", "usb debugging", "lock", "passcode", "themes", "notes", "contacts and calendar", "files", "files and apps", "65500 files", "in memory", "settings", "wifi", "maps", "maps: search", "maps: trust", "power", "no disk", "a disk with other data"]
+PARTS = ["main", "home", "partitions", "usb debugging", "lock", "passcode", "themes", "notes", "contacts and calendar", "files", "files and apps", "65500 files", "in memory", "settings", "wifi", "maps", "maps: search", "maps: trust", "camera", "phone", "power", "suspend", "no disk", "a disk with other data"]
 if len(sys.argv) < 2:  # each part has its own virtual machine: run them together
     runs = [subprocess.Popen([sys.executable, __file__, part], stdout=subprocess.PIPE, text=True) for part in PARTS]
     for run in runs: print(run.communicate()[0], end="")
@@ -28,7 +28,7 @@ def start(disk, loader="build/qemu/loader.img", locked=False, more=()):
         "-cpu", "cortex-a53", "-m", "size=2G", "-rtc", "base=2026-12-24T13:05:00", "-display", "none",
         "-device", f"loader,file={loader},addr=0x70000000,cpu-num=0",
         "-global", "virtio-mmio.force-legacy=false", "-device", "virtio-tablet-device", *drive,
-        "-device", "ramfb", "-serial", "file:" + serial, "-qmp", f"unix:{qmp_path},server,nowait", *more])
+        "-device", "ramfb", "-serial", "file:" + serial, "-qmp", f"unix:{qmp_path},server,nowait", *more, *([] if "-serial" in more else ["-serial", "null"])])
     end = time.time() + 40
     while not all(s in log() for s in ("gui: ready", "qemu_touch: ready", "ramfb on")):
         if time.time() > end or vm.poll() is not None: raise SystemExit("did not boot:\n" + log())
@@ -89,13 +89,13 @@ def send(x=None, y=None, down=None):
 def tap(x, y):
     send(x, y, True); send(x, y, False); time.sleep(0.4)
 
-APPS = ["Clock", "Notes", "Phone", "Contacts", "Calendar", "Files", "Disk", "Draw", "Settings", "Maps"]
-HOME = (360, 1340)
+APPS = ["Clock", "Notes", "Phone", "Contacts", "Calendar", "Files", "Disk", "Draw", "Settings", "Maps", "Camera", "Messages"]
+HOME = (360, 1390)  # on the home screen there is nothing
 
 def app(name, back=1):
     """Go to the home screen and open an app. Some screens are `back` steps away."""
     for _ in range(back): tap(*HOME)
-    i = APPS.index(name); tap(190 + i % 2 * 335, 270 + i // 2 * 250)
+    i = APPS.index(name); tap(130 + i % 3 * 230, 305 + i // 3 * 310)
 
 def write(s):
     """Type on the screen's keyboard, which has to show small letters."""
@@ -147,9 +147,9 @@ try:
         tap(600, 180)
         p = shot("tmp");       ok &= check("clear", p(350, 750), "000000")
         tap(*SAVE); ok &= check("an empty new drawing is not kept", files(disk), {})
-        app("Settings"); tap(360, 974); shot("5-about"); tap(*HOME)
+        app("Settings"); tap(360, 1086); shot("5-about"); tap(*HOME)
         tap(*HOME)
-        p = shot("tmp");       ok &= check("home again, without the Counter app", (p(400, 850), p(60, 1200), p(360, 1200)), ("1e2733", "1e2733", "10151c"))
+        p = shot("tmp");       ok &= check("home again, without the Counter app", (p(400, 850), p(60, 1200), p(245, 1200)), ("1e2733", "1e2733", "10151c"))
 
         def red(p): return p(350, 750) == "e4572e"
         canvas = [(x, y) for y in range(250, 1260, 3) for x in range(0, W, 3)]
@@ -186,7 +186,7 @@ try:
             open(tmp + "/part", "wb").write(sectors(first, 40 * MB)); return files(tmp + "/part")
         def line(n): return 360, 520 + n * 112
         def button(n): return 360, 480 + n * 140
-        def said(): p = shot("tmp"); return any(p(x, y) == "f3c13a" for x in range(40, 500) for y in range(98, 120))
+        def said(): p = shot("tmp"); return any(p(x, y) == "f3c13a" for x in range(40, 500) for y in range(94, 120))
         SMALLEST, LARGEST, MORE, DO = (190, 695), (520, 695), (520, 545), (360, 865)
         start(chip); system = sectors(1, 65 * MB - 1)
         app("Draw"); tap(*NEW); line_across(); tap(*SAVE); app("Notes"); tap(*NEW); key("h"); write("allo"); tap(*SAVE)
@@ -234,6 +234,13 @@ try:
         ok &= check("usb debugging: rubbish does no harm", "locked false" in phone("state"), True)
         phone("button"); time.sleep(1); ok &= check("usb debugging: asleep", "asleep true" in phone("state"), True)
         saved = phone("log", "saved"); ok &= check("usb debugging: the log is saved before sleep", ("storage: ready" in saved, "gui: asleep" in saved), (True, True))
+        # Real suspend: this firmware has none, so the phone has to go on with its normal sleep, and not try again.
+        said = phone("suspend"); end = time.time() + 50
+        while "does not suspend" not in log() and time.time() < end: time.sleep(0.2)
+        time.sleep(1); tail = [l.split("] ")[-1] for l in log().splitlines() if "suspend" in l]
+        ok &= check("usb debugging: a refused suspend", (said[:18], [re.sub(r"Some\(\d+\)", "TIME", l) for l in tail], "asleep true" in phone("state")),
+            ("Take the cable out", ["gui: suspends at TIME, battery 85 %, 3825 mAh", "gui: the firmware does not suspend: -1"], True))
+        phone("button"); phone("button"); time.sleep(34); ok &= check("usb debugging: it is not tried again", log().count("gui: suspends"), 1)
         phone("unlock"); count = log().count("gui: ready"); phone("restart"); end = time.time() + 30
         while log().count("gui: ready") <= count and time.time() < end: time.sleep(0.2)
         time.sleep(1); ok &= check("usb debugging: restarted", log().count("gui: ready"), count + 1)
@@ -249,11 +256,11 @@ try:
         send(360, 1400, True); time.sleep(0.1); held = shot("tmp"); send(360, 1100); time.sleep(0.2); p = shot("61-pushed-up")
         ok &= check("the lock screen follows the finger", any(all(p(x, y) == held(x, y + up) for x, y in every if y < H - 301) for up in (299, 300, 301)), True)
         ok &= check("the handle lights up", held(360, 1396), "3a7bd5")
-        ok &= check("and the home screen is behind it", (p(60, 1200), p(360, 1200)), ("1e2733", "10151c"))
+        ok &= check("and the home screen is behind it", (p(60, 1200), p(245, 1200)), ("1e2733", "10151c"))
         time.sleep(0.4); send(360, 1100, False); time.sleep(0.8); p = shot("tmp")
         ok &= check("not far enough: it falls back", all(p(*c) == lock(*c) for c in every), True)
         swipe(); p = shot("62-unlocked"); ok &= check("far enough: it opens", [p(*c) for c in home], ["1e2733"] * 3)
-        app("Settings"); power(); power(); send(360, 1400, True); send(360, 1250); send(360, 1250, False); time.sleep(0.7); p = shot("tmp"); ok &= check("so does a short but fast one, to the same screen", (p(42, 190), p(42, 1100), p(42, 1210)), ("1e2733", "1e2733", "10151c"))
+        app("Settings"); power(); power(); send(360, 1400, True); send(360, 1250); send(360, 1250, False); time.sleep(0.7); p = shot("tmp"); ok &= check("so does a short but fast one, to the same screen", (p(42, 190), p(42, 1210), p(20, 1210)), ("1e2733", "1e2733", "10151c"))
         tap(*HOME); app("Notes"); tap(*NEW); key("h"); write("al"); tap(*DELETE)
         def brightness(): return [int(l.split()[-1]) for l in log().splitlines() if "brightness" in l]
         power(); p = shot("tmp"); ok &= check("the power button switches the light off", (brightness()[-1], any(p(*c) != "000000" for c in every)), (0, False))
@@ -273,7 +280,7 @@ try:
             time.sleep(0.6)
         def passcode(): return files(disk).get("Settings", bytes(18))[13:18]
         def is_pad(p): return p(60, 460) == "1e2733" and p(60, 1160) == "10151c" and p(500, 1160) == "1e2733"
-        start(disk); app("Settings"); tap(*line(6)); shot("65-passcode-off"); tap(360, 205); shot("66-new-passcode")
+        start(disk); app("Settings"); tap(*line(7)); shot("65-passcode-off"); tap(360, 205); shot("66-new-passcode")
         tap(*HOME); shot("tmp"); tap(360, 205); enter("1234"); enter("1235"); p = shot("67-not-the-same")
         ok &= check("a slip is noticed", (any(p(x, y) == "f3c13a" for x in range(40, 500) for y in range(98, 120)), passcode()), (True, bytes(5)))
         enter("1234"); enter("1234"); shot("68-passcode-on"); ok &= check("the passcode is on", passcode(), b"\x011234")
@@ -285,8 +292,8 @@ try:
         for i in range(5): enter("999" + str(i))
         p = shot("72-wait"); at = time.time(); enter("1234"); ok &= check("after five wrong ones even the right one has to wait", is_pad(shot("tmp")), True)
         power(); power(); swipe(); enter("1234"); ok &= check("sleeping does not shorten that", is_pad(shot("tmp")), True)
-        time.sleep(max(0, at + 32 - time.time())); enter("1234"); p = shot("73-home"); ok &= check("then it opens", (p(60, 270), p(360, 1200)), ("1e2733", "10151c"))
-        app("Settings"); tap(*line(6)); tap(360, 355); enter("0000"); ok &= check("turning it off needs it", passcode(), b"\x011234"); tap(*HOME)
+        time.sleep(max(0, at + 32 - time.time())); enter("1234"); p = shot("73-home"); ok &= check("then it opens", (p(60, 270), p(245, 1200)), ("1e2733", "10151c"))
+        app("Settings"); tap(*line(7)); tap(360, 355); enter("0000"); ok &= check("turning it off needs it", passcode(), b"\x011234"); tap(*HOME)
         tap(360, 205); enter("1234"); enter("7"); power(); power(); swipe(); enter("1234"); shot("74-half-changed")
         ok &= check("half a new passcode is none", passcode(), b"\x011234")
         tap(360, 205); enter("1234"); enter("0907"); enter("0907"); ok &= check("changed", passcode(), b"\x010907")
@@ -294,10 +301,36 @@ try:
         power(); power(); swipe(); p = shot("tmp"); ok &= check("and no longer asked for", p(42, 205), "1e2733")
         ok &= check("the log does not have it", any(c in log() for c in ("1234", "0907")), False)
         ok &= check("passcode: no faults", "FAULT" in log().upper(), False)
+    elif part == "home":
+        def label(p, i): return [p(20 + i % 3 * 230 + x, 160 + i // 3 * 310 + y) for y in range(110, 180, 3) for x in range(6, 214, 3)]
+        def middle(i): return 130 + i % 3 * 230, 305 + i // 3 * 310
+        def order(): return [APPS[n - 1] for n in files(disk)["Settings"][-len(APPS):]]
+        def drag(a, b, drop=True, hold=0.9):
+            (x, y), (x2, y2) = middle(a), middle(b)
+            send(x, y, True); time.sleep(hold)
+            for i in range(1, 11): send(x + (x2 - x) * i // 10, y + (y2 - y) * i // 10); time.sleep(0.03)
+            if drop: send(x2, y2, False); time.sleep(0.5)
+        start(disk); first = shot("tmp"); names = [label(first, i) for i in range(12)]
+        def shown(p): return [APPS[names.index(label(p, i))] if label(p, i) in names else None for i in range(12)]
+        ok &= check("home: the usual order", shown(first), APPS)
+        drag(7, 0, hold=0); ok &= check("home: a finger that does not wait moves nothing", (shown(shot("tmp")), files(disk)), (APPS, {}))
+        send(*middle(4), True); time.sleep(1); send(440, 560); time.sleep(0.2); p = shot("home-lifted")
+        ok &= check("home: the tile is under the finger, and its place is empty", (p(395, 420), p(255, 475), p(300, 730)), ("3a7bd5", "10151c", "10151c"))
+        send(440, 560, False); time.sleep(0.5)
+        ok &= check("home: let go at the same place, nothing opens or changes", (shown(shot("tmp")), files(disk)), (APPS, {}))
+        drag(7, 0); new = ["Draw"] + [a for a in APPS if a != "Draw"]
+        p = shot("home-moved"); ok &= check("home: the others make room", (shown(p), order()), (new, new))
+        tap(*middle(0)); q = shot("tmp"); ok &= check("home: it opens the app that is shown", (q(60, 150), q(60, 850)), ("1e2733", "10151c")); tap(*HOME)
+        drag(0, 11); new = new[1:] + new[:1]; ok &= check("home: from the first to the last", (shown(shot("tmp")), order()), (new, new))
+        cut_power(); start(disk); ok &= check("home: the order stays after a power cut", shown(shot("tmp")), new)
+        drag(3, 5, drop=False); power(1.3); shot("home-menu"); send(*middle(5), False); time.sleep(0.3)
+        moved = new[:3] + new[4:6] + new[3:4] + new[6:]; ok &= check("home: the power menu puts the tile down", order(), moved)
+        power(); power(); swipe(); ok &= check("home: and it stays there", shown(shot("tmp")), moved)
+        ok &= check("home: no faults", "FAULT" in log().upper(), False)
     elif part == "themes":
         def line(n): return 360, 190 + n * 112
         THEMES = [("10151c", "1e2733"), ("f4f5f7", "dde2e8"), ("0e1a14", "1b2e24"), ("1e1320", "36233a"), ("000000", "241c0e")]
-        start(disk); app("Settings"); tap(*line(5))
+        start(disk); app("Settings"); tap(*line(6))
         for i in (1, 2, 3, 4, 0, 1):
             tap(500, 270 + i * 140 - 60 - 10); p = shot(f"8{i}-theme")
             ok &= check(f"theme {i}", (p(10, 1000), p(42, 1300), files(disk).get("Settings")), (*THEMES[i], None))
@@ -346,7 +379,7 @@ try:
         ok &= check("each app has its folder", (files(disk).keys(), dict(folders)),
                     ({"Milk and tea", "Drawing", "Contacts"}, {"Milk and tea": 0, "Drawing": 1, "Contacts": 2}))
         tap(*line(0)); shot("24-applications"); tap(*line(8)); p = shot("tmp")
-        ok &= check("Settings opens from the Applications folder", (p(42, 974), p(42, 1086), p(42, 1210)), ("1e2733", "1e2733", "10151c"))
+        ok &= check("Settings opens from the Applications folder", (p(42, 1086), p(42, 1210), p(20, 1210)), ("1e2733", "1e2733", "10151c"))
         app("Files"); tap(*line(1)); shot("25-documents"); tap(*line(0)); shot("26-file")
         tap(*OPEN); write(" x"); tap(*SAVE)
         ok &= check("opened from Files and changed", files(disk)["Milk and tea"], b"Milk and tea x")
@@ -379,7 +412,7 @@ try:
         ok &= check("networks that are open or not possible say so", [any(p(x, 425 + i * 86 + dy) != "1e2733" for x in range(540, 610) for dy in range(20)) for i in range(3)], [False, True, True])
         tap(540, 335); time.sleep(0.8); p = shot("40-wifi-again")
         ok &= check("a new search finds the new network", [bars(p, i) for i in range(5)], [4, 4, 3, 2, 1])
-        tap(*HOME); tap(*line(1)); p = shot("41-time")
+        tap(*HOME); tap(*line(2)); p = shot("41-time")
         for y in (762, 904, 1046, 1046): tap(600, y)                      # a day, an hour and two minutes later
         tap(600, 620); tap(420, 620); tap(420, 1046); tap(360, 205); shot("42-time-changed"); app("Clock", 2); shot("43-clock-pm")
         ok &= check("settings are in Config on the disk", (saved(), folders["Settings"]), ((True, True, 86400 + 3600 + 60, False, 128), 4))
@@ -389,11 +422,11 @@ try:
         app("Files", 2); tap(*line(5)); tap(*line(0)); tap(360, 905); tap(360, 905)
         app("Settings", 2); tap(*line(0)); p = shot("tmp")
         ok &= check("deleting the file brings the defaults back", (saved(), bars(p, 0) > 0), ((False, False, 0, False, 0), False))
-        tap(*HOME); tap(*line(3)); shot("45-usb-off"); tap(360, 205); shot("46-usb-on"); tap(*HOME); shot("47-settings-usb")
+        tap(*HOME); tap(*line(4)); shot("45-usb-off"); tap(360, 205); shot("46-usb-on"); tap(*HOME); shot("47-settings-usb")
         ok &= check("USB debugging starts switched off, and is kept", saved()[3], True)
         def brightness(): return [int(l.split()[-1]) for l in log().splitlines() if "brightness" in l]
         ok &= check("the screen starts at half brightness", brightness()[-1], 128)
-        tap(*line(4)); shot("53-brightness"); before = len(brightness())
+        tap(*line(5)); shot("53-brightness"); before = len(brightness())
         send(360, 450, True)
         for x in range(360, 60, -30): send(x, 700)                       # the finger may leave the slider
         send(0, 700); p = shot("54-darkest"); seen = brightness()[before + 1:]
@@ -407,7 +440,7 @@ try:
     elif part == "wifi":
         def line(n): return 360, 190 + n * 112
         def net(n): return 300, 435 + n * 86
-        def warns(p): return any(p(x, y) == "f3c13a" for x in range(40, 700) for y in range(98, 120))
+        def warns(p): return any(p(x, y) == "f3c13a" for x in range(40, 700) for y in range(94, 120))
         def saved(): d = files(disk).get("Settings", bytes(118)); return d[21], d[22:54].rstrip(b"\0"), any(d[54:118])
         def zone(): d = files(disk)["Settings"]; return struct.unpack("<q", d[2:10])[0], d[20] - 100
         def symbol(p): return p(520, 8) == "f2f5f8"
@@ -434,7 +467,7 @@ try:
         tap(*net(0)); time.sleep(1.2); shot("121-network-details"); tap(*HOME); tap(530, 205); tap(360, 540); write("1.2.3"); tap(*SAVE); p = shot("122-dns-wrong"); ok &= check("a wrong DNS server is not taken", warns(p), True)
         write(".40"); tap(*SAVE); shot("123-dns-own"); d = files(disk)["Settings"]; ok &= check("DNS server and kind of address are kept", options(), (bytes([1, 2, 3, 40]), 1, mark))
         tap(200, 300); tap(360, 810); tap(*HOME); time.sleep(1); d = files(disk)["Settings"]; ok &= check("and back", (options(), symbol(shot("tmp"))), ((bytes(4), 0, mark), True))
-        tap(*net(0)); shot("107-network"); tap(*HOME); tap(*HOME); tap(*line(1)); shot("108-time")
+        tap(*net(0)); shot("107-network"); tap(*HOME); tap(*HOME); tap(*line(2)); shot("108-time")
         ok &= check("the time comes from the internet", (abs(zone()[0]) <= 2, zone()[1]), (True, 0))
         tap(600, 1188); tap(600, 1188); tap(420, 904); shot("109-zone"); tap(*HOME)
         ok &= check("the time zone moves with the hours and by quarters", zone()[1], -2)
@@ -465,7 +498,7 @@ try:
         import https
         WATER, LAND = "a6cfe6", "f4f1ea"
         def line(n): return 360, 190 + n * 112
-        def warns(p): return any(p(x, y) == "f3c13a" for x in range(40, 700) for y in range(98, 120))
+        def warns(p): return any(p(x, y) == "f3c13a" for x in range(40, 700) for y in range(94, 120))
         def coast(p, y=700): return next((x for x in range(W - 2) if {p(x, y), p(x + 2, y)} == {WATER, LAND}), None)
         def saved(): return files(disk).get("Maps", b"").decode().split("\n")
         def wait(done, most=8):
@@ -480,7 +513,7 @@ try:
         try:
             start(disk, "build/qemu/loader.img" if part == "maps: trust" else tmp + "/loader.img", more=net); app("Maps"); time.sleep(0.5); p = shot("120-maps-no-wifi" if part == "maps" else "tmp")
             ok &= check("without Wi-Fi the map says so", (warns(p), p(360, 700)), (True, "dedbd5"))
-            tap(105, 1340); app("Settings", 0); tap(*line(8)); p = shot("121-map-servers" if part == "maps" else "tmp"); tap(300, 210)
+            tap(105, 1340); app("Settings", 0); tap(*line(9)); p = shot("121-map-servers" if part == "maps" else "tmp"); tap(300, 210)
             for _ in range(24): key("del", 0.02)
             key("123")
             for c in f"{https.HOST}:{port}": key(c)
@@ -509,9 +542,13 @@ try:
                 ok &= check("nothing jumps between two fingers, also when it is drawn again", all(type(n) is float and abs(n) <= 2 for n in far), True)
                 shot("125-two-fingers"); send(260, 480, False)
                 qmp("input-send-event", events=[{"type": "btn", "data": {"down": False, "button": "middle"}}])
-                wait(lambda: not warns(shot("tmp"))); p = shot("126-larger"); big = [int(n) for n in saved()[2].split()] if len(saved()) > 3 else None
+                wait(lambda: not warns(shot("tmp"))); p = shot("126-larger")
                 tap(540, 1340); time.sleep(1); shot("127-smaller"); tap(640, 1340); wait(lambda: not warns(shot("tmp"))); shot("128-larger-again")
-                tap(105, 1340); size = int(saved()[2].split()[2]); ok &= check("two fingers make it twice as large", 17000 < size < 19000, True)
+                tap(105, 1340); size = int(saved()[2].split()[2]); ok &= check("two fingers make it twice as large", 17000 < size < 19000, True); app("Maps", 0); time.sleep(0.5)
+                tap(430, 1340); wait(lambda: shot("tmp")(360, 680) == "1a73e8"); time.sleep(1.5); p = shot("126-here")
+                ok &= check("GPS: the phone's place comes to the middle", (p(360, 680), p(360, 666)), ("1a73e8", "ffffff")); tap(540, 1340); time.sleep(0.5); send(300, 600, True); send(400, 600); send(500, 600); time.sleep(0.2); p = shot("tmp"); send(500, 600, False)
+                ok &= check("GPS: it stays at its place on the map", (p(360, 680) == "1a73e8", any(p(x, 680) == "1a73e8" for x in range(530, 590))), (False, True))
+                tap(105, 1340); size = int(saved()[2].split()[2]); ok &= check("the map is where the phone is", 9e6 < size < 11e6, True)
             if part == "maps: search":
                 tap(335, 1340); shot("129-search"); tap(360, 210); write("rue "); key("123"); key("5"); tap(*SAVE)
                 wait(lambda: shot("tmp")(60, 200) == "1e2733"); p = shot("130-places")
@@ -528,11 +565,54 @@ try:
             ok &= check(part + ": no faults", "FAULT" in log().upper() or "panicked" in log(), False)
         finally:
             server.kill()
+    elif part == "camera":                                              # qemu_camera.rs: a color in each corner
+        import qoi
+        def wait(done, most=20):
+            end = time.time() + most
+            while not done() and time.time() < end: time.sleep(0.2)
+            return done()
+        def kind(color):
+            r, g, b = (int(color[i:i + 2], 16) for i in (0, 2, 4)); top = max(r, g, b)
+            return "dark" if top < 60 else "gray" if top - min(r, g, b) < 40 else "rgb"[(r, g, b).index(top)]
+        def corners(p): return "".join(kind(p(x, y))[0] for x, y in ((180, 370), (540, 370), (180, 850), (540, 850)))
+        known = {}
+        def photos():
+            """Name, width and pixels of each."""
+            now = {name: data for name, data in files(disk).items() if name.endswith(".qoi")}
+            return {name: known.get(name) or known.setdefault(name, (int.from_bytes(data[4:8], "big"), qoi.read(data))) for name, data in now.items()}
+        def quarters(photo): w, d = photo; h = len(d) // 3 // w; return "".join(kind(d[(h * y // 4 * w + w * x // 4) * 3:][:3].hex())[0] for x, y in ((1, 1), (3, 1), (1, 3), (3, 3)))
+        TAKE, TURN, PHOTOS, BACK, OLDER, NEWER, REMOVE = (360, 1190), (360, 1340), (580, 1340), (195, 1340), (195, 1195), (525, 1195), (525, 1340)
+        start(disk); app("Camera"); ok &= check("the rear camera, upright", wait(lambda: corners(shot("tmp")) == "rgbg" and "lens at 832" in log().splitlines()[-1]), True)
+        time.sleep(1); p = shot("130-camera"); ok &= check("no message", any(p(x, y) == "f3c13a" for x in range(40, 700) for y in range(94, 125)), False)
+        ok &= check("neither dark nor too bright", 90 < int(p(540, 850)[:2], 16) < 230, True)
+        tap(*PHOTOS); p = shot("131-no-photos"); ok &= check("no photos yet", (any(p(x, y) == "f3c13a" for x in range(40, 700) for y in range(94, 125)), corners(p)), (True, "rgbg"))
+        moves = log().count("lens at 0"); tap(360, 600); ok &= check("a tap focuses again", wait(lambda: log().count("lens at 0") > moves), True)
+        time.sleep(3); tap(*TAKE); wait(lambda: photos()); time.sleep(0.5); shot("132-saved"); name, data = next(iter(photos().items()), ("", (1, b"")))
+        ok &= check("a photo is a file that another program reads", (data[0], len(data[1]), quarters(data)), (1560, 1560 * 2104 * 3, "rgbg"))
+        ok &= check("its name is the time, and its place the pictures", (bool(re.fullmatch(r"2026-12-24 13\.0\d\.\d\d\.qoi", name)), folders[name]), (True, 1))
+        tap(*TURN); ok &= check("the front camera is a mirror", wait(lambda: "Front is on" in log() and corners(shot("tmp")) == "rgbg"[1::-1] + "rgbg"[:1:-1]), True); shot("133-front")
+        time.sleep(1); tap(*TAKE); wait(lambda: len(photos()) == 2); second = photos(); time.sleep(0.5)
+        ok &= check("but not its photo", [(photo[0], quarters(photo)) for photo in second.values()], [(1560, "rgbg"), (1224, "rgbg")])
+        tap(*PHOTOS); time.sleep(1); p = shot("134-photo"); ok &= check("the photo is shown, and the camera is off", (corners(p), "camera: off" in log().splitlines()[-1]), ("rgbg", True))
+        ok &= check("it is the newest one", (p(60, 1195), p(620, 1195)), ("1e2733", "10151c"))
+        tap(180, 370); near = shot("135-close"); ok &= check("a tap shows a part of it", corners(near), "rrrr")
+        send(600, 900, True); [send(600 - i * 50, 900 - i * 60) for i in range(1, 10)]; send(150, 360, False); time.sleep(0.5); moved = shot("136-moved")
+        ok &= check("a finger moves it", corners(moved), "gggg")
+        tap(300, 600); ok &= check("and another tap shows all of it", corners(shot("tmp")), "rgbg")
+        tap(*OLDER); time.sleep(0.8); p = shot("137-older"); ok &= check("the one before", (corners(p), p(60, 1195), p(620, 1195)), ("rgbg", "10151c", "1e2733"))
+        power(); power(); swipe(); ok &= check("still there after sleep", corners(shot("tmp")), "rgbg")
+        tap(*REMOVE); tap(*REMOVE); time.sleep(0.8); left = photos(); ok &= check("deleted after two taps", list(left), [max(second)])
+        ok &= check("then the camera is back", wait(lambda: corners(shot("tmp")) == "grgb"), True)
+        power(); time.sleep(1); ok &= check("no camera in sleep", "camera: off" in [l for l in log().splitlines() if "camera" in l][-1], True)
+        power(); swipe(); ok &= check("and again after it", wait(lambda: corners(shot("tmp")) == "grgb"), True)
+        tap(140, 1340); time.sleep(0.5); ok &= check("home: the camera is off", "camera: off" in [l for l in log().splitlines() if "camera" in l][-1], True)
+        app("Files"); tap(360, 190 + 2 * 112); tap(360, 190); tap(360, 575); time.sleep(0.8); ok &= check("Files opens it too", corners(shot("138-from-files")), "rgbg")
+        ok &= check("camera: no faults", "FAULT" in log().upper(), False)
     elif part == "power":
         def line(n): return 360, 190 + n * 112
         def saved(): return tuple(files(disk).get("Settings", bytes(20))[18:20])
         def is_menu(p): return (p(145, 960), p(200, 510), p(200, 650), p(200, 790)) == ("10151c", "1e2733", "1e2733", "1e2733") and p(138, 600) == "3a7bd5"
-        start(disk); app("Settings"); tap(*line(2)); time.sleep(1.2); p = shot("120-battery")
+        start(disk); app("Settings"); tap(*line(3)); time.sleep(1.2); p = shot("120-battery")
         def asleep(p): return any(p(x, y) == "f2f5f8" for x in range(40, 240) for y in range(690, 720))
         before = asleep(p); power(); time.sleep(2.5); power(); time.sleep(0.5); swipe(); time.sleep(1.2)
         ok &= check("the battery screen says what the last sleep used", (before, asleep(shot("120-slept"))), (False, True))
@@ -555,6 +635,23 @@ try:
         while log().count("gui: ready") == count and time.time() < end: time.sleep(0.2)
         time.sleep(1); ok &= check("reboot starts the system again", (log().count("gui: ready"), "gui: restarting" in log()), (count + 1, True))
         ok &= check("files are still there", set(files(disk)), {"Settings", "Hello worl", "Contacts"}); ok &= check("power: no faults", "FAULT" in log().upper(), False)
+    elif part == "suspend":                                             # this firmware refuses it, see tests/imx.py
+        def suspended(count):
+            end = time.time() + 45
+            while log().count("does not suspend") < count and time.time() < end: time.sleep(0.2)
+            time.sleep(1); return log().count("does not suspend")
+        def on_disk(text): return text.encode("utf-16-le") in open(disk, "rb").read()
+        start(disk); app("Notes"); tap(*NEW); key("h"); write("ello"); before = on_disk("Unsaved note"); power()
+        ok &= check("suspend: by itself after a while, and an open note is copied before", (suspended(1), before, on_disk("Unsaved note")), (1, False, True))
+        ok &= check("suspend: the copy is gone afterwards", [n for n in files(disk) if n != "Settings"], [])
+        power(); swipe(); tap(*SAVE); ok &= check("suspend: the note itself is still open", files(disk).get("Hello"), b"Hello")
+        cut_power(); kept = files(disk)["Settings"]; data = open(disk, "rb").read()
+        ok &= check("suspend: one that came back does not count as failed", kept[-2 - len(APPS)], 0)
+        open(disk, "wb").write(data.replace(kept, kept[:-2 - len(APPS)] + b"\3" + kept[-1 - len(APPS):]))
+        start(disk); power(); time.sleep(36); ok &= check("suspend: not after three that did not wake", log().count("gui: suspends"), 0)
+        power(); swipe(); app("Settings"); tap(360, 526); time.sleep(1); shot("127-deep-sleep-failed"); tap(360, 1255); time.sleep(0.5); tap(*HOME)
+        ok &= check("suspend: until the user wants it again", files(disk)["Settings"][-2 - len(APPS)], 0); shot("128-after")
+        ok &= check("suspend: no faults", "FAULT" in log().upper(), False)
     elif part == "in memory":                                           # the phone's storage program
         # Its controller is plain memory here, so no chip answers.
         devices = ("iomuxc", "0x30330000", "0x1000"), ("ccm", "0x30380000", "0x10000"), ("usdhc1", "0x30b40000", "0x1000")
@@ -610,6 +707,62 @@ try:
         cut_power(); start(disk); app("Files"); tap(*line(3)); tap(*line(0)); tap(*OPEN); p = shot("tmp")
         ok &= check("drawing is still there after a power cut", p(350, 750), "f2f5f8")
         ok &= check("files and apps: no faults", "FAULT" in log().upper(), False)
+    elif part == "phone":                                               # network.py: a modem, and people who call
+        sys.path.insert(0, "tests"); from network import Network
+        socket_ = tmp + "/modem"
+        start(disk, more=["-serial", f"unix:{socket_},server=on,wait=off"]); network = Network(socket_, pin="4321")
+        said = lambda: re.findall(r"modem: (.*)", log().replace("\r", ""))
+        def until(what, end=8):
+            end = time.time() + end
+            while not what() and time.time() < end: time.sleep(0.1)
+            time.sleep(0.3); return bool(what())
+        def dial(number): [tap(140 + "123456789*0#".index(c) % 3 * 220, 375 + "123456789*0#".index(c) // 3 * 190) for c in number]
+        messages = lambda: files(disk).get("Messages", b"").decode().split("\0")[:-1]
+        app("Contacts"); tap(*NEW); key("z"); write("oe"); key("\n"); [key(c) for c in "0612345678"]; tap(*SAVE)
+        app("Phone"); shot("140-off"); ok &= check("the modem is off at first", [*said(), *network.heard], [])
+        app("Settings"); tap(360, 302); tap(360, 205); until(lambda: "Pin" in said()); shot("141-settings")
+        ok &= check("it wants the card's number", said(), ["Starting", "Pin"])
+        app("Phone", 2); dial("0000"); shot("142-pin"); tap(250, 1145); until(lambda: network.tries == 2)
+        ok &= check("a wrong one is tried once", network.tries, 2)
+        dial("4321"); tap(250, 1145); ok &= check("the right one, and there is a network", until(lambda: "Ready" in said()), True); shot("143-ready")
+        ok &= check("the card's number is not in the log", "4321" in log(), False)
+        # A call from here.
+        dial("+33612345678".replace("+33", "0")); tap(250, 1145); until(lambda: network.call); shot("144-calls")
+        ok &= check("the number arrives there", network.call and network.call[2], "0612345678")
+        until(lambda: "call Active" in said()); time.sleep(1); shot("145-talks"); tap(140, 585); time.sleep(0.5); tap(580, 585)
+        ok &= check("tones", until(lambda: network.tones == "13"), True)
+        tap(360, 1275); ok &= check("we hang up", until(lambda: network.call is None and said()[-1] == "call None"), True)
+        ok &= check("the states of a call", [s for s in said() if s.startswith("call")], ["call Dialing", "call Ringing", "call Active", "call None"])
+        p = shot("146-after"); ok &= check("the phone app is there again", p(140, 1080), "1e2733")
+        # One from there, while something else is open.
+        app("Notes"); tap(*NEW); key("h"); write("alf"); network.ring("+33612345678"); until(lambda: "call Incoming" in said()); shot("147-rings")
+        tap(525, 1200); ok &= check("we answer", until(lambda: network.call and network.call[1] == 0), True); shot("148-answered")
+        network.hang_up(); until(lambda: said()[-1] == "call None"); write(" done"); tap(*SAVE)
+        ok &= check("the note is still there", until(lambda: files(disk).get("Half done") == b"Half done"), True)
+        # In sleep.
+        power(); time.sleep(1); network.ring("+4930123456"); until(lambda: said()[-1] == "call Incoming"); time.sleep(0.7); p = shot("149-wakes")
+        ok &= check("a call wakes the phone", (p(500, 1120), log().count("gui: awake")), ("1e2733", 1))
+        network.hang_up(); until(lambda: said()[-1] == "call None"); time.sleep(0.5); p = shot("tmp")
+        ok &= check("nobody answers: it sleeps again", (p(360, 700), log().count("gui: asleep")), ("000000", 2))
+        network.message("+33612345678", "Ça va ? €5"); until(lambda: messages())
+        power(); shot("150-missed"); swipe(); power(); power(); network.ring("+4930123456"); time.sleep(1.5); tap(190, 1200)
+        ok &= check("we decline, over the lock screen", until(lambda: network.call is None), True); time.sleep(0.5); p = shot("151-locked")
+        ok &= check("the lock screen is there again", p(360, 1397) != p(360, 1350), True); swipe()
+        # Messages.
+        ok &= check("a message is a line in a file", messages(), ["2026-12-29 23:59 < +33612345678\nCa va ? E5"])
+        long = "This one is long. " * 20
+        network.message("+33612345678", long.strip()); until(lambda: len(messages()) == 2)
+        ok &= check("a long one in three parts is one, and the modem is empty", (messages()[1:], until(lambda: not network.stored)), ([f"2026-12-29 23:59 < +33612345678\n{long.strip()}"], True))
+        app("Messages"); shot("152-messages"); tap(*row(0)); shot("153-message"); tap(190, 1200); shot("154-answer")
+        key("o"); write("n my way"); shot("155-typed"); tap(*SAVE); until(lambda: network.sent)
+        ok &= check("an answer is sent", (network.sent, messages()[0][16:]), ([("+33612345678", "On my way", None)], " > +33612345678\nOn my way"))
+        shot("156-sent"); network.registered = False; until(lambda: said()[-1] == "Searching", 14)
+        tap(*row(0)); tap(190, 1200); key("n"); write("o"); tap(*SAVE); p = shot("157-no-network")
+        ok &= check("without a network the text stays", (len(network.sent), len(messages())), (1, 3)); tap(360, 1340)
+        app("Messages"); tap(*row(0)); tap(525, 1340); tap(525, 1340); ok &= check("deleted", until(lambda: len(messages()) == 2), True)
+        app("Settings"); tap(360, 302); tap(360, 205); ok &= check("off again", until(lambda: said()[-1] == "Off"), True)
+        shot("158-home")
+
     elif part == "contacts and calendar":
         start(disk)
         app("Contacts")
@@ -621,13 +774,12 @@ try:
         shot("13-contacts")
         contacts = b"Anna\n112\0Zoe\n0612345678\0"
         ok &= check("contacts are sorted on the disk", files(disk).get("Contacts"), contacts)
-        tap(*row(1)); shot("14-contact"); tap(360, 575); time.sleep(1.2); shot("15-call")
-        tap(360, 1145); shot("16-phone")                                 # hang up
+        tap(*row(1)); shot("14-contact"); tap(190, 575); shot("16-phone")  # there is no modem
         app("Phone")
         for _ in range(12): tap(580, 1145)
         for x in (140, 140, 360): tap(x, 375)
         p = shot("17-dialed"); ok &= check("number is shown", any(p(x, 200) == "f2f5f8" for x in range(250, 470)), True)
-        tap(250, 1145); shot("18-call-anna"); tap(360, 1145)
+
 
         app("Calendar"); p = shot("19-calendar")
         ok &= check("24 December 2026 is a Thursday, and today", p(320, 790), "1f6b50")

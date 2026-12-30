@@ -27,6 +27,7 @@ pub struct Battery {
     pub milliamperes: i32, // negative: the battery gives
     pub celsius: i32,
     pub cable: u32, // the mA that it may give
+    pub left: u32, // mAh
 }
 
 impl Battery {
@@ -38,11 +39,12 @@ impl Battery {
 #[repr(C)]
 pub struct Shared {
     known: AtomicU32,
-    values: [AtomicU32; 7],
+    values: [AtomicU32; 8],
     limit: AtomicU32,
     slow: AtomicU32,
     asleep: AtomicU32,
     slept: AtomicU32,
+    suspended: AtomicU32,
 }
 
 pub fn shared() -> &'static Shared {
@@ -54,7 +56,7 @@ impl Shared {
     /// of a change only for a second.
     pub fn set(&self, battery: Option<Battery>) {
         if let Some(b) = battery {
-            let values = [b.percent as u32, b.state as u32, b.charge as u32, b.millivolts, b.milliamperes as u32, b.celsius as u32, b.cable];
+            let values = [b.percent as u32, b.state as u32, b.charge as u32, b.millivolts, b.milliamperes as u32, b.celsius as u32, b.cable, b.left];
             self.values.iter().zip(values).for_each(|(to, value)| to.store(value, Relaxed));
         }
         self.known.store(battery.is_some() as u32, Release);
@@ -65,7 +67,7 @@ impl Shared {
             return None;
         }
         use State::*;
-        let [percent, state, charge, millivolts, milliamperes, celsius, cable] = self.values.each_ref().map(|v| v.load(Relaxed));
+        let [percent, state, charge, millivolts, milliamperes, celsius, cable, left] = self.values.each_ref().map(|v| v.load(Relaxed));
         Some(Battery {
             percent: percent.min(100) as u8,
             state: [Used, Charging, Full, Limit, Paused][state.min(4) as usize],
@@ -74,6 +76,7 @@ impl Shared {
             milliamperes: milliamperes as i32,
             celsius: celsius as i32,
             cable,
+            left,
         })
     }
 
@@ -92,6 +95,14 @@ impl Shared {
     }
     pub fn is_asleep(&self) -> bool {
         self.asleep.load(Relaxed) != 0
+    }
+
+    /// Seconds in real suspend since the start: `now_us` stands still in it.
+    pub fn add_suspended(&self, seconds: u32) {
+        self.suspended.fetch_add(seconds, Relaxed);
+    }
+    pub fn suspended(&self) -> u32 {
+        self.suspended.load(Relaxed)
     }
 
     /// The mean mA that the phone took from the battery in its last sleep without a cable, or 0.

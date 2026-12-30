@@ -10,8 +10,8 @@ use crate::control::{number, Answer, ANSWER};
 use crate::rt::{call, has_channel, now_us};
 use crate::{log, println};
 
-const BUFFER: usize = 0x9101_0000; // same address in both PDs
-const BUFFER_SIZE: usize = 0x6_0000 - 2 * NAME;
+const BUFFER: usize = 0xa300_0000; // same address in both PDs
+const BUFFER_SIZE: usize = 0x100_0000 - 2 * NAME; // a photo needs up to 13 MB
 const NAMES: usize = BUFFER + BUFFER_SIZE; // the name a request is about, and a new one
 const LIST: usize = 0xa200_0000; // count, order, files; the same address in both PDs
 const CHANNEL: usize = 1; // in the PD that uses files
@@ -41,7 +41,7 @@ fn list() -> (&'static [u32], &'static [File]) {
 }
 
 /// All files, sorted by name.
-pub fn files() -> impl ExactSizeIterator<Item = &'static File> {
+pub fn files() -> impl ExactSizeIterator<Item = &'static File> + DoubleEndedIterator {
     let (order, files) = list();
     order.iter().map(|&slot| &files[slot as usize])
 }

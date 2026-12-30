@@ -21,6 +21,9 @@ pub struct Usdhc(Regs);
 impl Usdhc {
     /// The controller of the main storage, with its clock and pins.
     pub fn main_storage() -> Result<Usdhc, Error> {
+        // Both controllers lose data if their bus clock is not in step with IPG (NXP's erratum ERR011232), and after
+        // a suspend two dividers of the same PLL may not be. So it uses the one that AHB and IPG have: 133 MHz.
+        clock_root(0x8900, 4, 1, 1);
         gate_on(81);
         clock_root(0xac00, 1, 1, 8); // 50 MHz
         pin(0x0a0, 0x308, 0, 0x83); // clock

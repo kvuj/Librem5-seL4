@@ -10,6 +10,8 @@
     phone.py type "TEXT"              on the open keyboard; | is enter, ~ deletes a letter
     phone.py button [long]            the power button
     phone.py restart
+    phone.py suspend 100              suspend 100 times for some seconds, also with the cable; the button ends it
+    phone.py suspend                  sleep now; 30 s after the cable is out it really suspends, also if that did not work before
     phone.py log                      all that is still in memory (the newest 256 KB)
     phone.py log saved | before       what is on the storage: of this start, or of the one before
     phone.py follow [SECONDS]         the log as it goes on
@@ -168,6 +170,8 @@ def run(phone, words):
     elif verb == "type": phone.ask("gui", "type " + " ".join(rest))
     elif verb == "button": phone.ask("gui", "button " + (rest[0] if rest else "short"))
     elif verb == "restart": phone.ask("gui", "restart")
+    elif verb == "suspend" and rest: phone.ask("gui", f"suspend {int(rest[0])}"); print("It takes about 10 s for each. Then look for \"trial\" in the log.")
+    elif verb == "suspend": phone.ask("gui", "suspend"); print("Take the cable out now. It suspends after 30 to 40 s. The power button or a cable wakes it.")
     elif verb == "log": print(phone.log(*rest), end="")
     elif verb == "follow":
         phone.show = lambda text: print(text, end="", flush=True)

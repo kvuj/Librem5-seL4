@@ -13,7 +13,8 @@ esac
 
 cargo build --release --bins
 mkdir -p "build/$target"
-$sdk/bin/microkit "system/$target.system" --board $board --config debug \
+# kernel/sdk is that SDK with our kernel, see kernel/build.py.
+MICROKIT_SDK="$PWD/kernel/sdk" $sdk/bin/microkit "system/$target.system" --board $board --config debug \
     --search-path target/aarch64-unknown-none/release \
     -o "build/$target/loader.img" -r "build/$target/report.txt"
 ls -l "build/$target/loader.img"

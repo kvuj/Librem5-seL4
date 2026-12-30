@@ -1,0 +1,29 @@
+diff --git a/src/arch/arm/64/config.cmake b/src/arch/arm/64/config.cmake
+index 2f814e01b..bdbfc4030 100644
+--- a/src/arch/arm/64/config.cmake
++++ b/src/arch/arm/64/config.cmake
+@@ -18,3 +18,4 @@ add_sources(
+          kernel/thread.c
+          kernel/vspace.c
+-  ASMFILES head.S traps.S idle.S)
++         suspend.c
++  ASMFILES head.S traps.S idle.S suspend.S)
+diff --git a/src/arch/arm/object/smc.c b/src/arch/arm/object/smc.c
+index ccbb18d7f..23ee10cf4 100644
+--- a/src/arch/arm/object/smc.c
++++ b/src/arch/arm/object/smc.c
+@@ -44,7 +44,13 @@ static inline smc_args_t doSMC(smc_args_t smc_args)
+ }
+ 
++word_t suspendSystem(void);
++
+ static exception_t invokeSMCCall(smc_args_t smc_args, bool_t call)
+ {
+-    smc_args = doSMC(smc_args);
++    if (smc_args.arg[0] == 0xc400000e) {
++        smc_args.arg[0] = suspendSystem();
++    } else {
++        smc_args = doSMC(smc_args);
++    }
+ 
+     if (call) {

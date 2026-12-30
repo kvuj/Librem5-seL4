@@ -2,18 +2,21 @@
 //! once. When a part of it is missing or too coarse, that program draws a new one.
 
 use crate::text::Text;
-use crate::{Gui, Screen, CONFIG, MAPS, MAPS_FILE};
+use crate::{Gui, Screen, CONFIG, GPS, MAPS, MAPS_FILE};
 use core::mem::take;
 use l5os::gfx::{fill, stretch, text, Rect};
+use l5os::gps;
 use l5os::input::{Kind, Touch};
 use l5os::map::{root, View};
 use l5os::maps::{self, shared, State, CLOSEST, FARTHEST, SEEN};
+use l5os::places::place;
 use l5os::rt::{notify, now_us};
 use l5os::store;
 use l5os::theme::theme;
 
 pub const AREA: Rect = Rect::new(0, 120, SEEN.0 as i32, SEEN.1 as i32);
 const NOTHING: u32 = 0xdedbd5; // where there is no picture yet
+const HERE: u32 = 0x1a73e8;
 
 /// The server for tiles. The one for addresses is the user's choice, see README.md.
 const SERVERS: [&str; 2] = ["vector.openstreetmap.org", "photon.komoot.io"];
@@ -26,6 +29,8 @@ pub struct Map {
     moved: bool, // and not shown yet
     shown: (u32, u64), // which picture, and when
     pin: Option<Point>,
+    here: Option<Point>, // where the phone is
+    waiting: bool, // go there as soon as it is known
     pub servers: [Text; 2],
     saved: Option<View>, // as it is in the file
 }
@@ -38,6 +43,8 @@ impl Map {
         moved: false,
         shown: (0, 0),
         pin: None,
+        here: None,
+        waiting: false,
         servers: [Text::EMPTY; 2],
         saved: None,
     };
@@ -87,8 +94,22 @@ impl Map {
         notify(MAPS);
     }
 
-    /// The part of the last picture that belongs on the screen.
+    /// The part of the last picture that belongs on the screen, and the phone's place on it.
     fn show(&mut self) {
+        self.show_picture();
+        let Some((x, y)) = self.here else { return };
+        let (x, y) = ((x - self.view.x) * self.view.size + AREA.w as f64 / 2.0, (y - self.view.y) * self.view.size + AREA.h as f64 / 2.0);
+        if (0.0..AREA.w as f64).contains(&x) && (0.0..AREA.h as f64).contains(&y) {
+            for (radius, color) in [(16, 0xffffff), (11, HERE)] {
+                for line in -radius..=radius {
+                    let half = root((radius * radius - line * line) as f32) as i32;
+                    fill(Rect::new(AREA.x + x as i32 - half, AREA.y + y as i32 + line, 2 * half + 1, 1).clip(&AREA), color);
+                }
+            }
+        }
+    }
+
+    fn show_picture(&mut self) {
         self.shown.1 = now_us();
         let Some((picture, count, drawn)) = shared().picture() else { return fill(AREA, NOTHING) };
         self.shown.0 = count;
@@ -156,6 +177,42 @@ impl Gui {
         self.map.wish();
     }
 
+    /// Switch the GPS on, and go to the phone's place now or when it is known.
+    pub fn locate(&mut self) {
+        gps::shared().set_wanted(true);
+        notify(GPS);
+        self.map.waiting = true;
+        self.follow_place();
+        self.draw_map_state();
+    }
+
+    /// Once a second while the map is open.
+    pub fn follow_place(&mut self) {
+        let fix = gps::shared().get().1.fix.filter(|_| gps::shared().wanted());
+        let here = fix.map(|fix| place(fix.north, fix.east));
+        let map = &mut self.map;
+        let moved = here != core::mem::replace(&mut map.here, here);
+        if let (Some((x, y)), true) = (here, map.fingers[0].is_none() && map.waiting) {
+            const STREETS: f64 = 2e7;
+            map.waiting = false;
+            map.view = View { x, y, size: map.view.size.max(STREETS) };
+            map.limit();
+            map.wish();
+            map.show();
+        } else if moved {
+            map.show();
+        }
+    }
+
+    /// When the map is left, or the phone sleeps.
+    pub fn stop_gps(&mut self) {
+        if gps::shared().wanted() {
+            gps::shared().set_wanted(false);
+            notify(GPS);
+        }
+        (self.map.here, self.map.waiting) = (None, false);
+    }
+
     /// The whole screen is drawn again.
     pub fn draw_map(&mut self) {
         self.map.show();
@@ -164,9 +221,17 @@ impl Gui {
     }
 
     pub fn draw_map_state(&self) {
-        let text_now = map_state(shared().state());
-        fill(Rect::new(40, 98, 640, 22), theme().bg);
-        text(40, 98, 3, theme().warning, text_now.as_str());
+        let gps = gps::shared();
+        let text_now = match (shared().state(), gps.get()) {
+            (State::Ready, (0, _)) if gps.wanted() => Text::new(format_args!("The GPS starts")),
+            (State::Ready, (_, news)) if gps.wanted() => match news.fix {
+                Some(fix) => Text::new(format_args!("You are here, within {} m", fix.meters)),
+                None => Text::new(format_args!("Looking for satellites: {} heard", news.heard)),
+            },
+            (state, _) => map_state(state),
+        };
+        fill(Rect::new(40, 94, 640, 26), theme().bg);
+        text(40, 94, 3, theme().warning, text_now.as_str());
     }
 
     /// The maps program has something new: a picture, places, or trouble.
@@ -226,6 +291,7 @@ impl Gui {
     /// When the map is left.
     pub fn close_map(&mut self) {
         shared().set_open(false);
+        self.stop_gps();
         if self.map.saved != Some(self.map.view) {
             self.save_map();
         }

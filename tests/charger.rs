@@ -1,7 +1,7 @@
 //! rustc --edition 2021 --test -O tests/charger.rs -o build/charger-test && build/charger-test
 #[path = "../src/charger.rs"]
 mod charger;
-use charger::{cable, choose, device_only, enough, gauge, is_reversed, wanted, Charge, Charge::*, COUNT, ORDER, ROLES};
+use charger::{cable, choose, device_only, enough, gauge, is_reversed, usb_c_needs, wanted, Charge, Charge::*, COUNT, ORDER, ROLES};
 
 /// The limits, read from the registers as the chip's data sheet says.
 fn limits(r: [u8; COUNT]) -> (bool, u32, u32, u32) {
@@ -97,6 +97,16 @@ fn the_phone_is_always_the_device() {
     // Seen on the phone: charging and connected to a Mac, and with the wrong part.
     assert_eq!([0x0d, 0x6d].map(is_reversed), [false, true]);
     assert_eq!([0x00, 0x08, 0x20, 0x1d, 0x4d, 0x7d].map(is_reversed), [false, false, false, false, false, true]);
+}
+
+#[test]
+fn the_usb_c_chip_keeps_running() {
+    // Seen on the phone: 1d after a start from the cable's power.
+    assert_eq!(usb_c_needs(b'A', 0x1d), Some(b"DBfg"));
+    assert_eq!(usb_c_needs(b'A', 0x19), None);
+    assert_eq!([0x00, 0x1d, 0xff].map(|flags| usb_c_needs(b'B', flags)), [Some(b"GAID"); 3]);
+    // No answer, or one of the other modes (DISC, PTCH): leave it alone.
+    assert!([0, b'D', b'P', 0xff].iter().all(|&mode| usb_c_needs(mode, 0xff).is_none()));
 }
 
 #[test]

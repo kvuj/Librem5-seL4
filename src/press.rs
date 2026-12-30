@@ -3,7 +3,7 @@
 
 #[derive(Default)]
 pub struct Presses {
-    last: u64, // the time of the last interrupt, in microseconds
+    pub last: u64, // the time of the last interrupt, in microseconds
     /// Interrupts since the last press that were none, for USB debugging.
     pub ignored: u32,
     /// It could not be cleared, so the interrupt stays off until `tick`.

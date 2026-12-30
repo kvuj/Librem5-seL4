@@ -3,6 +3,7 @@ name = "l5os"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-2.0-only"
+autotests = false
 
 # Rule: fewer than 10 dependencies including transitive ones. Today: none.
 [dependencies]
@@ -18,3 +19,7 @@ strip = "debuginfo"
 
 [profile.dev]
 panic = "abort"
+
+[[example]] # tests only, see tests/kernel.py
+name = "kernel"
+path = "tests/kernel.rs"

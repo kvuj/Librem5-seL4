@@ -124,7 +124,7 @@ impl Form {
         self.fields.iter().filter(|f| f.lines > 0).count()
     }
 
-    fn focus(&mut self, i: usize) {
+    pub fn focus(&mut self, i: usize) {
         self.focus = i;
         self.symbols = self.fields[i].digits;
         self.shift = !self.symbols && !self.fields[i].exact && self.text(i).is_empty();

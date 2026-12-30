@@ -405,7 +405,15 @@ fn sleep(mode: &Mode) {
     println!("display: off{}", if done.is_err() { ", but the panel did not answer" } else { "" });
 }
 
-/// From the GUI: 1 for a picture, 0 for none.
+/// In sleep nothing needs much of the memory, and its speed costs power.
+fn slow_down(slow: &mut bool) {
+    if let Some((speed, number)) = memory::slow(firmware_call).filter(|_| !*slow) {
+        println!("display: memory slows down to {speed} million transfers per second");
+        *slow = memory::change(firmware_call, number);
+    }
+}
+
+/// From the GUI: 1 for a picture, 0 for none, and in sleep 2 before a real suspend, 3 if the sleep goes on after it.
 fn called((mode, slow): &mut State, [on, ..]: [usize; 3]) -> usize {
     if on == 1 {
         processor(true);
@@ -416,14 +424,17 @@ fn called((mode, slow): &mut State, [on, ..]: [usize; 3]) -> usize {
         }
         bring_up(mode, 3, 9);
         println!("display: on");
+    } else if on == 2 {
+        // The firmware brings the memory back at full speed, so it has to leave with that.
+        if core::mem::take(slow) && !memory::change(firmware_call, 0) {
+            println!("display: the memory stays slow");
+        }
+    } else if on == 3 {
+        slow_down(slow);
     } else {
         sleep(mode);
         processor(false);
-        // Nothing needs much of the memory now, and its speed costs power.
-        if let Some((speed, number)) = memory::slow(firmware_call).filter(|_| !*slow) {
-            println!("display: memory slows down to {speed} million transfers per second");
-            *slow = memory::change(firmware_call, number);
-        }
+        slow_down(slow);
     }
     0
 }

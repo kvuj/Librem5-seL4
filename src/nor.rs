@@ -40,6 +40,21 @@ impl Nor {
     }
 }
 
+/// Let go of the wires: the USB-C chip reads its firmware over the same ones when it starts, and cannot
+/// while we hold them. The phone's first stage leaves them held too. Clock, both data wires, select.
+pub fn release() {
+    GPIO5.clear(4, 0xf << 6); // inputs
+    for i in 0..4 {
+        pin(0x1f4 + i * 4, 0x45c + i * 4, 5, 0x82);
+    }
+}
+
+impl Drop for Nor {
+    fn drop(&mut self) {
+        release();
+    }
+}
+
 fn select(on: bool) {
     gpio_out(GPIO5, 9, !on);
 }

@@ -4,9 +4,10 @@ use crate::paint::CANVAS;
 use crate::text::Text;
 use crate::{app_for, owner, Action, Gui, Screen, Subject};
 use crate::{BRIGHTEST, DARKEST};
-use crate::{APPLICATIONS, CONTACTS, DOCUMENTS, EVENTS, FOLDERS, PICTURES};
+use crate::{APPLICATIONS, CONTACTS, DOCUMENTS, EVENTS, FOLDERS, MESSAGES, PICTURES};
+use crate::phone::Message;
 use crate::keyboard::Key;
-use crate::lock::{Step, DIGITS};
+use crate::lock::{Step, DIGITS, FAILURES};
 use core::ops::Range;
 use l5os::battery::{self, State as Power};
 use l5os::charger::Charge;
@@ -16,6 +17,7 @@ use l5os::parts::{Edit, PARTS};
 use l5os::maps;
 use crate::map::map_state;
 use l5os::gfx::{fill, text, text_centered, text_width, Rect, HEIGHT, SCREEN, WIDTH};
+use crate::home::{order, tile};
 use l5os::store::{self, Kind};
 use l5os::{log, rt};
 use l5os::wpa::Security;
@@ -24,7 +26,8 @@ use l5os::wifi::{self, letters, Link, Private, Stage, State};
 
 pub const INKS: [u32; 4] = [0xF2F5F8, 0xE4572E, 0x3FB68B, 0xF3C13A];
 
-static APPS: [(&str, Screen); 10] = [
+/// New ones come last: the order that the user has made counts by place.
+pub static APPS: [(&str, Screen); 12] = [
     ("Clock", Screen::Clock),
     ("Notes", Screen::Notes),
     ("Phone", Screen::Phone),
@@ -35,6 +38,8 @@ static APPS: [(&str, Screen); 10] = [
     ("Draw", Screen::Drawings),
     ("Settings", Screen::Settings),
     ("Maps", Screen::Map),
+    ("Camera", Screen::Camera),
+    ("Messages", Screen::List(MESSAGES)),
 ];
 /// The part of the brightness slider that takes touches.
 pub const SLIDER: Rect = Rect::new(60, 380, 600, 140);
@@ -71,11 +76,6 @@ fn clock(seconds: usize, half_day: bool) -> (Text, &'static str) {
         return (text, if hour < 12 { "AM" } else { "PM" });
     }
     (Text::new(format_args!("{hour:02}:{minute:02}")), "")
-}
-
-/// A phone number without spaces and the like.
-fn digits(s: &str) -> impl Iterator<Item = u8> + '_ {
-    s.bytes().filter(|c| c.is_ascii_digit() || *c == b'+')
 }
 
 fn network_row(i: usize) -> Rect {
@@ -127,6 +127,12 @@ impl Gui {
             Screen::Notes | Screen::Drawings => files(if self.screen == Screen::Notes { DOCUMENTS } else { PICTURES })
                 .filter(|(_, file)| app_for(file) == self.screen)
                 .for_each(|(i, file)| row(&|| cut(file.name.as_str(), 20), Action::Note(i))),
+            // The newest first.
+            Screen::List(MESSAGES) => self.lists[MESSAGES].items().iter().enumerate().rev().for_each(|(i, item)| {
+                let message = Message::new(item);
+                let sign = match message.kind { b'<' => "", b'x' => "! ", _ => "> " };
+                row(&|| cut(Text::new(format_args!("{sign}{}: {}", cut(self.who(message.number), 9).as_str(), message.text.split('\n').next().unwrap_or(""))).as_str(), 20), Action::Item(i));
+            }),
             Screen::List(list) => {
                 let skip = if list == EVENTS { 11 } else { 0 }; // the date
                 self.items().for_each(|(i, item)| row(&|| cut(&item.line(0)[skip..], 20), Action::Item(i)));
@@ -154,6 +160,7 @@ impl Gui {
                 };
                 for (name, value, screen) in [
                     ("Wi-Fi", wifi, Screen::Wifi),
+                    ("Mobile network", if self.settings.modem { "on" } else { "off" }, Screen::Modem),
                     ("Date and time", time, Screen::Time),
                     ("Battery", battery.as_str(), Screen::Battery),
                     ("USB debugging", usb, Screen::Usb),
@@ -184,6 +191,7 @@ impl Gui {
     fn has_new(&self) -> bool {
         match self.screen {
             Screen::Notes | Screen::Drawings => true,
+            Screen::List(MESSAGES) => true,
             Screen::List(list) => !self.lists[list].is_full(),
             _ => false,
         }
@@ -207,15 +215,17 @@ impl Gui {
             }
             return;
         }
+        if self.phone.shown {
+            return self.call_buttons(f);
+        }
         let delete = if self.sure { "Sure?" } else { "Delete" };
         if let Some(form) = &self.form {
             form.keys(&mut |rect, label, key| f(rect, label, Action::Key(key)));
         }
         match self.screen {
             Screen::Home => {
-                for (i, &(label, screen)) in APPS.iter().enumerate() {
-                    let (x, y) = (40 + i as i32 % 2 * 335, 160 + i as i32 / 2 * 250);
-                    f(Rect::new(x, y, 305, 230), label, Action::Open(screen));
+                for (place, app) in order(&self.settings.order).into_iter().enumerate() {
+                    f(tile(place), APPS[app].0, Action::Open(APPS[app].1));
                 }
                 return;
             }
@@ -261,17 +271,35 @@ impl Gui {
                 return f(BOTTOM, "Back", Action::Open(folder));
             }
             Screen::Contact => {
-                f(Rect::new(40, 500, 640, 150), "Call", Action::Call);
+                f(Rect::new(40, 500, 310, 150), "Call", Action::Call);
+                f(Rect::new(370, 500, 310, 150), "Message", Action::Write);
                 f(Rect::new(40, 680, 310, 130), "Edit", Action::Edit);
                 f(Rect::new(370, 680, 310, 130), delete, Action::Delete);
                 return f(BOTTOM, "Back", Action::Open(Screen::List(CONTACTS)));
             }
             Screen::Map => {
-                f(Rect::new(20, 1290, 170, 110), "Home", Action::Open(Screen::Home));
-                f(Rect::new(210, 1290, 250, 110), "Search", Action::Find);
-                f(Rect::new(480, 1290, 100, 110), "-", Action::Zoom(false));
-                f(Rect::new(600, 1290, 100, 110), "+", Action::Zoom(true));
+                f(Rect::new(20, 1290, 140, 110), "Home", Action::Open(Screen::Home));
+                f(Rect::new(175, 1290, 180, 110), "Search", Action::Find);
+                f(Rect::new(370, 1290, 120, 110), "GPS", Action::Locate);
+                f(Rect::new(505, 1290, 90, 110), "-", Action::Zoom(false));
+                f(Rect::new(610, 1290, 90, 110), "+", Action::Zoom(true));
                 return;
+            }
+            Screen::Camera => {
+                f(Rect::new(40, 1110, 640, 160), "Take", Action::Take);
+                f(Rect::new(40, 1290, 200, 110), "Home", Action::Open(Screen::Home));
+                f(Rect::new(260, 1290, 200, 110), "Turn", Action::Turn);
+                f(Rect::new(480, 1290, 200, 110), "Photos", Action::Photos);
+                return;
+            }
+            Screen::Photo => {
+                for (x, label, step) in [(40, "Older", -1), (370, "Newer", 1)] {
+                    if self.has_other_photo(step) {
+                        f(Rect::new(x, 1140, 310, 110), label, Action::Leaf(step));
+                    }
+                }
+                f(LEFT, "Back", Action::Open(self.back));
+                return f(RIGHT, delete, Action::Delete);
             }
             Screen::Places => {
                 if let Some(Ok(places)) = maps::shared().places() {
@@ -288,14 +316,14 @@ impl Gui {
                     }
                     f(Rect::new(500, 130, 200, 100), "Clear", Action::Clear);
                 }
-                let save = if self.screen == Screen::Edit && self.subject == Subject::Address { "Search" } else { "Save" };
+                let save = if self.screen == Screen::Edit && self.subject == Subject::Address { "Search" } else if self.form.is_some() && self.subject == Subject::Message { "Send" } else { "Save" };
                 f(Rect::new(40, 1290, 200, 110), save, Action::Save);
                 f(Rect::new(260, 1290, 200, 110), "Cancel", Action::Open(self.back));
                 let is_new = match self.subject {
                     _ if self.screen == Screen::Draw => self.file == store::Name::NONE,
                     Subject::Note => self.file == store::Name::NONE,
                     Subject::Item => self.item.is_none(),
-                    Subject::Rename | Subject::Password | Subject::Address | Subject::Servers | Subject::Names => true, // not the place to delete
+                    Subject::Rename | Subject::Password | Subject::Address | Subject::Servers | Subject::Names | Subject::Message => true, // not the place to delete
                 };
                 if !is_new {
                     f(Rect::new(480, 1290, 200, 110), delete, Action::Delete);
@@ -316,10 +344,20 @@ impl Gui {
                     let rect = Rect::new(40 + i as i32 % 3 * 220, 290 + i as i32 / 3 * 190, 200, 170);
                     f(rect, c.encode_utf8(&mut [0; 4]), Action::Dial(c as u8));
                 }
-                f(Rect::new(40, 1060, 420, 170), "Call", Action::Call);
+                f(Rect::new(40, 1060, 420, 170), if self.is_pin() { "Unlock" } else { "Call" }, Action::Call);
                 f(Rect::new(480, 1060, 200, 170), "Del", Action::Erase);
             }
-            Screen::Call => return f(Rect::new(40, 1060, 640, 170), "Hang up", Action::Open(Screen::Phone)),
+            Screen::Message => {
+                let again = self.item.and_then(|i| self.lists[MESSAGES].items().get(i)).is_some_and(|item| Message::new(item).kind == b'x');
+                f(Rect::new(40, 1140, 310, 120), if again { "Try again" } else { "Answer" }, Action::Write);
+                f(Rect::new(370, 1140, 310, 120), "Call", Action::Call);
+                f(LEFT, "Back", Action::Open(Screen::List(MESSAGES)));
+                return f(RIGHT, delete, Action::Delete);
+            }
+            Screen::Modem => {
+                f(Rect::new(40, 140, 640, 130), if self.settings.modem { "Turn off" } else { "Turn on" }, Action::Modem);
+                return f(BOTTOM, "Back", Action::Open(Screen::Settings));
+            }
             Screen::Disk => {
                 f(Rect::new(40, 1170, 310, 100), "Filesystem", Action::Open(Screen::Filesystem));
                 f(Rect::new(370, 1170, 310, 100), "Partitions", Action::Open(Screen::Partitions));
@@ -444,6 +482,9 @@ impl Gui {
                 }
                 f(Rect::new(40, 1020, 310, 120), "Slow", Action::Slow(true));
                 f(Rect::new(370, 1020, 310, 120), "Normal", Action::Slow(false));
+                if self.settings.failed >= FAILURES {
+                    f(Rect::new(40, 1232, 640, 50), "Deep sleep failed 3 times: try again", Action::DeepSleep);
+                }
                 return f(BOTTOM, "Back", Action::Open(Screen::Settings));
             }
             Screen::About | Screen::Brightness => return f(BOTTOM, "Back", Action::Open(Screen::Settings)),
@@ -464,7 +505,7 @@ impl Gui {
         });
     }
 
-    fn show_button(&self, r: Rect, label: &str, action: Action, pressed: bool) {
+    pub fn show_button(&self, r: Rect, label: &str, action: Action, pressed: bool) {
         let is_today = |day| self.today().is_some_and(|t| t.day == day && t.add_months(0) == self.month);
         let is_row = r.x == 40 && r.w == 640 && r.h == 100 && !matches!(action, Action::New);
         let color = match action {
@@ -544,10 +585,11 @@ impl Gui {
                 Subject::Address => "Search",
                 Subject::Servers => "Map servers",
                 Subject::Names => "DNS server",
+                Subject::Message => "Message",
             },
             Screen::Folder(folder) => FOLDERS[folder as usize],
             Screen::Draw if self.file == store::Name::NONE => "New drawing",
-            Screen::File | Screen::Draw => name.as_str(),
+            Screen::File | Screen::Draw | Screen::Photo => name.as_str(),
             Screen::Filesystem => "Filesystem",
             Screen::Partitions => "Partitions",
             Screen::Part => self.part.map_or("", |i| PART_NAMES[i]),
@@ -571,8 +613,10 @@ impl Gui {
             },
             Screen::Locked => "",
             Screen::Contact => "Contact",
+            Screen::Message => "Message",
+            Screen::Modem => "Mobile network",
             Screen::Places => "Places",
-            screen => APPS.iter().find(|(_, s)| *s == screen).map_or("Call", |(name, _)| name),
+            screen => APPS.iter().find(|(_, s)| *s == screen).map_or("", |(name, _)| name),
         };
         text(40, 30, 8, theme().fg, title);
         text(40, 98, 3, theme().warning, self.message);
@@ -615,11 +659,14 @@ impl Gui {
             }
             Screen::Locked => {
                 self.draw_time();
+                self.draw_missed();
                 text_centered(Rect::new(0, 1300, WIDTH, 40), 4, theme().dim, "Swipe up");
                 self.show_handle(false);
             }
             Screen::Themes => {}
             Screen::Map => self.draw_map(),
+            Screen::Camera => self.draw_camera(),
+            Screen::Photo => self.draw_photo(),
             Screen::Places => {
                 let words = match maps::shared().places() {
                     None => Text::new(format_args!("Searching")),
@@ -637,8 +684,13 @@ impl Gui {
                 text(40, 1165, 3, theme().dim, "Slow is up to 0.5 A and stays cooler,");
                 text(40, 1200, 3, theme().dim, "normal is up to 1.5 A.");
             }
-            Screen::Home | Screen::Clock | Screen::Call => self.draw_time(),
-            Screen::Phone => self.draw_number(),
+            Screen::Home | Screen::Clock => self.draw_time(),
+            Screen::Phone => {
+                self.draw_number();
+                text(40, 1246, 3, theme().dim, self.network_words().as_str());
+            }
+            Screen::Message => self.draw_message(),
+            Screen::Modem => self.draw_modem(),
             Screen::Notes | Screen::Drawings | Screen::List(_) | Screen::Folder(_) if self.row_count() == 0 => {
                 text(40, 290, 5, theme().dim, "Nothing here yet");
             }
@@ -749,21 +801,7 @@ impl Gui {
                     text(40, 502, 3, theme().dim, "Set by the internet");
                 }
             }
-            _ => {
-                // A call. There is no modem driver, so nothing is really dialed.
-                let number = self.number.as_str();
-                let contacts = self.lists[CONTACTS].items();
-                let name = contacts.iter().find(|c| digits(c.line(1)).eq(digits(number))).map_or("", |c| c.line(0));
-                fill(Rect::new(0, 300, WIDTH, 500), theme().bg);
-                text_centered(Rect::new(0, 300, WIDTH, 80), 7, theme().fg, fit(name, 16));
-                text_centered(Rect::new(0, 420, WIDTH, 80), 7, theme().fg, fit(number, 16));
-                if let Some((now, start)) = self.now.zip(self.call_start) {
-                    let s = now.saturating_sub(start);
-                    let time = Text::new(format_args!("{:02}:{:02}", s / 60, s % 60));
-                    text_centered(Rect::new(0, 560, WIDTH, 60), 6, theme().dim, time.as_str());
-                }
-                text_centered(Rect::new(0, 700, WIDTH, 40), 4, theme().warning, "Demo: no modem yet");
-            }
+            _ => {}
         }
     }
 
@@ -1013,12 +1051,6 @@ impl Gui {
             let details = Text::new(format_args!("Details {:04} {:06x}", log::shared().details(), rt::call(crate::CLOCK, [2, 0, 0]).unwrap_or(0)));
             text(40, 660, 4, theme().dim, details.as_str());
         }
-    }
-
-    pub fn draw_number(&self) {
-        let area = Rect::new(0, 140, WIDTH, 130);
-        fill(area, theme().bg);
-        text_centered(area, 8, theme().fg, self.number.as_str());
     }
 
     fn draw_filesystem(&self) {

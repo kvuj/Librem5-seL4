@@ -14,7 +14,7 @@ pub const SIZE: usize = 0x4_0000;
 pub const CHANNEL: usize = 9;
 /// How much of the log is kept on the storage.
 pub const KEPT: usize = 0x2_0000;
-const PROGRAMS: usize = 12;
+const PROGRAMS: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum State {

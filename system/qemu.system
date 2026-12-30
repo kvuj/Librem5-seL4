@@ -7,12 +7,20 @@
     <memory_region name="touch_ring" size="0x1000" phys_addr="0x91000000" />
     <memory_region name="wifi" size="0x1000" phys_addr="0x91001000" />
     <memory_region name="battery" size="0x1000" phys_addr="0x91002000" />
+    <memory_region name="gps" size="0x1000" phys_addr="0x91004000" />
+    <memory_region name="modem" size="0x1000" />
+    <memory_region name="uart1" size="0x1000" phys_addr="0x09040000" />
     <memory_region name="log" size="0x48000" phys_addr="0x91600000" />
     <memory_region name="usb_dma" size="0x1000" phys_addr="0x91700000" />
     <memory_region name="virtio_usb" size="0x1000" phys_addr="0x0a002000" />
     <memory_region name="display_dma" size="0x1000" phys_addr="0x91100000" />
     <memory_region name="touch_dma" size="0x1000" phys_addr="0x91200000" />
-    <memory_region name="store" size="0x60000" phys_addr="0x91010000" />
+    <memory_region name="store" size="0x1000000" page_size="0x200000" />
+    <!-- Cameras: what the GUI wants; two pictures for the screen and a photo; and the one that the GUI shows. -->
+    <memory_region name="camera" size="0x1000" />
+    <memory_region name="camera_pictures" size="0x1400000" page_size="0x200000" />
+    <memory_region name="viewer" size="0xe00000" page_size="0x200000" />
+    <memory_region name="camera_raw" size="0x400000" page_size="0x200000" />
     <memory_region name="files" size="0x600000" page_size="0x200000" />
     <memory_region name="disk_dma" size="0x11000" phys_addr="0x91300000" />
     <memory_region name="net_dma" size="0x20000" phys_addr="0x91500000" />
@@ -57,29 +65,35 @@
         <map mr="virtio" vaddr="0x0a003000" perms="rw" cached="false" />
         <map mr="disk_dma" vaddr="0x91300000" perms="rw" />
         <map mr="log" vaddr="0x91600000" perms="rw" />
-        <map mr="store" vaddr="0x91010000" perms="rw" />
+        <map mr="store" vaddr="0xa3000000" perms="rw" />
         <map mr="files" vaddr="0xa2000000" perms="rw" />
     </protection_domain>
 
     <protection_domain name="clock" priority="12" stack_size="0x4000">
         <program_image path="qemu_clock" />
         <map mr="battery" vaddr="0x91002000" perms="rw" />
+        <map mr="gps" vaddr="0x91004000" perms="rw" />
         <map mr="rtc" vaddr="0x09010000" perms="rw" cached="false" />
         <irq irq="34" id="1" />
     </protection_domain>
 
-    <protection_domain name="gui" priority="10" stack_size="0x40000">
+    <protection_domain name="gui" priority="10" stack_size="0x200000">
         <program_image path="gui" />
         <map mr="log" vaddr="0x91600000" perms="rw" />
         <map mr="fb" vaddr="0x90000000" perms="rw" />
         <map mr="touch_ring" vaddr="0x91000000" perms="rw" />
-        <map mr="store" vaddr="0x91010000" perms="rw" />
+        <map mr="store" vaddr="0xa3000000" perms="rw" />
         <map mr="files" vaddr="0xa2000000" perms="r" />
         <map mr="wifi" vaddr="0x91001000" perms="rw" />
         <map mr="battery" vaddr="0x91002000" perms="rw" />
         <map mr="pictures" vaddr="0xa0000000" perms="rw" />
+        <map mr="gps" vaddr="0x91004000" perms="rw" />
         <map mr="maps" vaddr="0x91500000" perms="rw" />
         <map mr="map_pictures" vaddr="0xa4000000" perms="r" />
+        <map mr="camera" vaddr="0x91005000" perms="rw" />
+        <map mr="modem" vaddr="0x91006000" perms="rw" />
+        <map mr="camera_pictures" vaddr="0xa6000000" perms="r" />
+        <map mr="viewer" vaddr="0xa8000000" perms="rw" />
     </protection_domain>
 
     <protection_domain name="wifi" priority="5" stack_size="0x4000">
@@ -98,6 +112,24 @@
         <map mr="maps" vaddr="0x91500000" perms="rw" />
         <map mr="map_pictures" vaddr="0xa4000000" perms="rw" />
         <map mr="map_memory" vaddr="0xb0000000" perms="rw" />
+    </protection_domain>
+
+    <!-- It plays both cameras. -->
+    <protection_domain name="camera" priority="7" stack_size="0x4000">
+        <program_image path="qemu_camera" />
+        <map mr="log" vaddr="0x91600000" perms="rw" />
+        <map mr="camera" vaddr="0x91005000" perms="rw" />
+        <map mr="camera_pictures" vaddr="0xa6000000" perms="rw" />
+        <map mr="camera_raw" vaddr="0x95000000" perms="rw" />
+    </protection_domain>
+
+    <!-- The modem: calls and messages. It only knows text from there, no files and no screen. -->
+    <protection_domain name="modem" priority="9" stack_size="0x8000">
+        <program_image path="qemu_modem" />
+        <map mr="log" vaddr="0x91600000" perms="rw" />
+        <map mr="modem" vaddr="0x91006000" perms="rw" />
+        <map mr="uart1" vaddr="0x09040000" perms="rw" cached="false" />
+        <irq irq="40" id="1" />
     </protection_domain>
 
     <channel>
@@ -148,5 +180,30 @@
     <channel>
         <end pd="maps" id="9" />
         <end pd="usb" id="9" />
+    </channel>
+    <!-- It plays the GPS too. -->
+    <channel>
+        <end pd="gui" id="10" />
+        <end pd="clock" id="10" />
+    </channel>
+    <channel>
+        <end pd="gui" id="11" />
+        <end pd="camera" id="0" />
+    </channel>
+    <channel>
+        <end pd="camera" id="9" />
+        <end pd="usb" id="12" />
+    </channel>
+    <channel>
+        <end pd="gui" id="12" />
+        <end pd="modem" id="0" />
+    </channel>
+    <channel>
+        <end pd="clock" id="5" />
+        <end pd="modem" id="2" />
+    </channel>
+    <channel>
+        <end pd="modem" id="9" />
+        <end pd="usb" id="13" />
     </channel>
 </system>

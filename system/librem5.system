@@ -8,6 +8,7 @@
     <memory_region name="touch_ring" size="0x1000" phys_addr="0x91000000" />
     <memory_region name="wifi" size="0x1000" phys_addr="0x91001000" />
     <memory_region name="battery" size="0x1000" phys_addr="0x91002000" />
+    <memory_region name="gps" size="0x1000" phys_addr="0x91004000" />
     <memory_region name="gpio1" size="0x1000" phys_addr="0x30200000" />
     <memory_region name="gpio2" size="0x1000" phys_addr="0x30210000" />
     <memory_region name="gpio3" size="0x1000" phys_addr="0x30220000" />
@@ -28,6 +29,15 @@
     <!-- The power button. -->
     <memory_region name="snvs" size="0x1000" phys_addr="0x30370000" />
     <!-- Battery and charger. -->
+    <memory_region name="uart2" size="0x1000" phys_addr="0x30890000" />
+    <!-- Sound: the ports to the chip and to the modem, and the vibrator. -->
+    <memory_region name="sai2" size="0x1000" phys_addr="0x308b0000" />
+    <memory_region name="sai6" size="0x1000" phys_addr="0x30030000" />
+    <memory_region name="pwm1" size="0x1000" phys_addr="0x30660000" />
+    <memory_region name="mipi1" size="0x1000" phys_addr="0x30a70000" />
+    <memory_region name="csi1" size="0x1000" phys_addr="0x30a90000" />
+    <memory_region name="mipi2" size="0x1000" phys_addr="0x30b60000" />
+    <memory_region name="csi2" size="0x1000" phys_addr="0x30b80000" />
     <memory_region name="i2c4" size="0x1000" phys_addr="0x30a50000" />
     <!-- 1 is the main storage, 2 the Wi-Fi card. ecspi1 is the flash chip with the Wi-Fi firmware. -->
     <memory_region name="usdhc1" size="0x1000" phys_addr="0x30b40000" />
@@ -35,6 +45,10 @@
     <memory_region name="ecspi1" size="0x1000" phys_addr="0x30820000" />
 
     <!-- USB debugging: what all programs print, the USB-C controller, and memory for its transfers. -->
+    <memory_region name="modem" size="0x1000" />
+    <memory_region name="usb_host" size="0x10000" phys_addr="0x38200000" />
+    <memory_region name="usb_host_phy" size="0x1000" phys_addr="0x382f0000" />
+    <memory_region name="usb_host_dma" size="0x20000" phys_addr="0x910a0000" />
     <memory_region name="log" size="0x48000" phys_addr="0x91600000" />
     <memory_region name="usb" size="0x10000" phys_addr="0x38100000" />
     <memory_region name="usb_phy" size="0x1000" phys_addr="0x381f0000" />
@@ -43,7 +57,12 @@
     <!-- A new system on its way from USB debugging to the storage. -->
     <memory_region name="update" size="0x1000000" page_size="0x200000" phys_addr="0x94000000" />
 
-    <memory_region name="store" size="0x60000" phys_addr="0x91010000" />
+    <memory_region name="store" size="0x1000000" page_size="0x200000" />
+    <!-- Cameras: what the GUI wants; two pictures for the screen and a photo; and the one that the GUI shows. -->
+    <memory_region name="camera" size="0x1000" />
+    <memory_region name="camera_pictures" size="0x1400000" page_size="0x200000" />
+    <memory_region name="viewer" size="0xe00000" page_size="0x200000" />
+    <memory_region name="camera_raw" size="0xc00000" page_size="0x200000" phys_addr="0x95000000" />
     <memory_region name="files" size="0x600000" page_size="0x200000" />
     <memory_region name="ram_disk" size="0x400000" page_size="0x200000" />
     <memory_region name="unpack" size="0x200000" page_size="0x200000" />
@@ -56,7 +75,7 @@
     <memory_region name="map_memory" size="0x3000000" page_size="0x200000" />
 
     <!-- smc: it asks the firmware to switch on the display's power domain.
-         The display must stay the highest: the others start after its init. -->
+         The others start after its init. Only sound is higher, which touches nothing before a call. -->
     <protection_domain name="display" priority="30" stack_size="0x4000" smc="true">
         <program_image path="display" />
         <map mr="log" vaddr="0x91600000" perms="rw" />
@@ -111,7 +130,7 @@
         <map mr="usdhc1" vaddr="0x30b40000" perms="rw" cached="false" />
         <map mr="ram_disk" vaddr="0xa0000000" perms="rw" />
         <map mr="update" vaddr="0x94000000" perms="rw" />
-        <map mr="store" vaddr="0x91010000" perms="rw" />
+        <map mr="store" vaddr="0xa3000000" perms="rw" />
         <map mr="files" vaddr="0xa2000000" perms="rw" />
     </protection_domain>
 
@@ -126,27 +145,47 @@
         <irq irq="87" id="1" />
     </protection_domain>
 
+    <!-- Where the phone is. Only the GUI hears it. -->
+    <protection_domain name="gps" priority="13" stack_size="0x4000">
+        <program_image path="gps" />
+        <map mr="log" vaddr="0x91600000" perms="rw" />
+        <map mr="gps" vaddr="0x91004000" perms="rw" />
+        <map mr="uart2" vaddr="0x30890000" perms="rw" cached="false" />
+        <map mr="gpio3" vaddr="0x30220000" perms="rw" cached="false" />
+        <map mr="iomuxc" vaddr="0x30330000" perms="rw" cached="false" />
+        <map mr="ccm" vaddr="0x30380000" perms="rw" cached="false" />
+        <irq irq="59" id="1" />
+    </protection_domain>
+
     <!-- smc: switch off and restart. -->
     <protection_domain name="button" priority="14" stack_size="0x4000" smc="true">
         <program_image path="button" />
         <map mr="log" vaddr="0x91600000" perms="rw" />
         <map mr="ccm" vaddr="0x30380000" perms="rw" cached="false" />
         <map mr="snvs" vaddr="0x30370000" perms="rw" cached="false" />
+        <map mr="iomuxc" vaddr="0x30330000" perms="rw" cached="false" />
+        <map mr="gpio1" vaddr="0x30200000" perms="rw" cached="false" />
+        <map mr="gpio3" vaddr="0x30220000" perms="rw" cached="false" />
         <irq irq="36" id="1" />
     </protection_domain>
 
-    <protection_domain name="gui" priority="10" stack_size="0x40000">
+    <protection_domain name="gui" priority="10" stack_size="0x200000">
         <program_image path="gui" />
         <map mr="log" vaddr="0x91600000" perms="rw" />
         <map mr="fb" vaddr="0x90000000" perms="rw" />
         <map mr="touch_ring" vaddr="0x91000000" perms="rw" />
-        <map mr="store" vaddr="0x91010000" perms="rw" />
+        <map mr="store" vaddr="0xa3000000" perms="rw" />
         <map mr="files" vaddr="0xa2000000" perms="r" />
         <map mr="wifi" vaddr="0x91001000" perms="rw" />
         <map mr="battery" vaddr="0x91002000" perms="rw" />
         <map mr="pictures" vaddr="0xa0000000" perms="rw" />
+        <map mr="gps" vaddr="0x91004000" perms="rw" />
         <map mr="maps" vaddr="0x91500000" perms="rw" />
         <map mr="map_pictures" vaddr="0xa4000000" perms="r" />
+        <map mr="camera" vaddr="0x91005000" perms="rw" />
+        <map mr="modem" vaddr="0x91006000" perms="rw" />
+        <map mr="camera_pictures" vaddr="0xa6000000" perms="r" />
+        <map mr="viewer" vaddr="0xa8000000" perms="rw" />
     </protection_domain>
 
     <protection_domain name="power" priority="8" stack_size="0x4000">
@@ -164,6 +203,7 @@
         <program_image path="wifi" />
         <map mr="log" vaddr="0x91600000" perms="rw" />
         <map mr="wifi" vaddr="0x91001000" perms="rw" />
+        <map mr="battery" vaddr="0x91002000" perms="r" />
         <map mr="packets" vaddr="0x91400000" perms="rw" />
         <map mr="gpio2" vaddr="0x30210000" perms="rw" cached="false" />
         <map mr="gpio3" vaddr="0x30220000" perms="rw" cached="false" />
@@ -184,6 +224,59 @@
         <map mr="maps" vaddr="0x91500000" perms="rw" />
         <map mr="map_pictures" vaddr="0xa4000000" perms="rw" />
         <map mr="map_memory" vaddr="0xb0000000" perms="rw" />
+    </protection_domain>
+
+    <!-- The cameras. smc: their power domains. -->
+    <protection_domain name="camera" priority="7" stack_size="0x4000" smc="true">
+        <program_image path="camera" />
+        <map mr="log" vaddr="0x91600000" perms="rw" />
+        <map mr="camera" vaddr="0x91005000" perms="rw" />
+        <map mr="camera_pictures" vaddr="0xa6000000" perms="rw" />
+        <map mr="camera_raw" vaddr="0x95000000" perms="rw" />
+        <map mr="gpio1" vaddr="0x30200000" perms="rw" cached="false" />
+        <map mr="gpio4" vaddr="0x30230000" perms="rw" cached="false" />
+        <map mr="gpio5" vaddr="0x30240000" perms="rw" cached="false" />
+        <map mr="iomuxc" vaddr="0x30330000" perms="rw" cached="false" />
+        <map mr="gpr" vaddr="0x30340000" perms="rw" cached="false" />
+        <map mr="ccm" vaddr="0x30380000" perms="rw" cached="false" />
+        <map mr="src" vaddr="0x30390000" perms="rw" cached="false" />
+        <map mr="mipi1" vaddr="0x30a70000" perms="rw" cached="false" />
+        <map mr="csi1" vaddr="0x30a90000" perms="rw" cached="false" />
+        <map mr="mipi2" vaddr="0x30b60000" perms="rw" cached="false" />
+        <map mr="csi2" vaddr="0x30b80000" perms="rw" cached="false" />
+        <irq irq="74" id="1" />
+        <irq irq="75" id="2" />
+    </protection_domain>
+
+    <!-- The modem: calls and messages. It only knows text from there, no files and no screen. -->
+    <protection_domain name="modem" priority="9" stack_size="0x8000" smc="true">
+        <program_image path="modem" />
+        <map mr="log" vaddr="0x91600000" perms="rw" />
+        <map mr="modem" vaddr="0x91006000" perms="rw" />
+        <map mr="usb_host" vaddr="0x38200000" perms="rw" cached="false" />
+        <map mr="usb_host_phy" vaddr="0x382f0000" perms="rw" cached="false" />
+        <map mr="usb_host_dma" vaddr="0x910a0000" perms="rw" cached="false" />
+        <map mr="gpio1" vaddr="0x30200000" perms="rw" cached="false" />
+        <map mr="gpio3" vaddr="0x30220000" perms="rw" cached="false" />
+        <map mr="gpio4" vaddr="0x30230000" perms="rw" cached="false" />
+        <map mr="iomuxc" vaddr="0x30330000" perms="rw" cached="false" />
+        <map mr="ccm" vaddr="0x30380000" perms="rw" cached="false" />
+        <irq irq="73" id="1" />
+    </protection_domain>
+
+    <!-- The sound of calls. Above all others, because it may never be late; it does nothing without a call. -->
+    <protection_domain name="sound" priority="35" stack_size="0x10000">
+        <program_image path="sound" />
+        <map mr="log" vaddr="0x91600000" perms="rw" />
+        <map mr="sai2" vaddr="0x308b0000" perms="rw" cached="false" />
+        <map mr="sai6" vaddr="0x30030000" perms="rw" cached="false" />
+        <map mr="pwm1" vaddr="0x30660000" perms="rw" cached="false" />
+        <map mr="gpio1" vaddr="0x30200000" perms="rw" cached="false" />
+        <map mr="iomuxc" vaddr="0x30330000" perms="rw" cached="false" />
+        <map mr="anatop" vaddr="0x30360000" perms="rw" cached="false" />
+        <map mr="ccm" vaddr="0x30380000" perms="rw" cached="false" />
+        <irq irq="128" id="1" />
+        <irq irq="122" id="2" />
     </protection_domain>
 
     <channel>
@@ -270,5 +363,53 @@
     <channel>
         <end pd="maps" id="9" />
         <end pd="usb" id="9" />
+    </channel>
+    <channel>
+        <end pd="gps" id="9" />
+        <end pd="usb" id="11" />
+    </channel>
+    <channel>
+        <end pd="gui" id="10" />
+        <end pd="gps" id="0" />
+    </channel>
+    <channel>
+        <end pd="gui" id="11" />
+        <end pd="camera" id="0" />
+    </channel>
+    <channel>
+        <end pd="camera" id="3" pp="true" />
+        <end pd="touch" id="4" />
+    </channel>
+    <channel>
+        <end pd="camera" id="4" pp="true" />
+        <end pd="power" id="4" />
+    </channel>
+    <channel>
+        <end pd="camera" id="9" />
+        <end pd="usb" id="12" />
+    </channel>
+    <channel>
+        <end pd="gui" id="12" />
+        <end pd="modem" id="0" />
+    </channel>
+    <channel>
+        <end pd="clock" id="5" />
+        <end pd="modem" id="2" />
+    </channel>
+    <channel>
+        <end pd="modem" id="9" />
+        <end pd="usb" id="13" />
+    </channel>
+    <channel>
+        <end pd="modem" id="3" pp="true" />
+        <end pd="sound" id="0" />
+    </channel>
+    <channel>
+        <end pd="modem" id="4" pp="true" />
+        <end pd="touch" id="5" />
+    </channel>
+    <channel>
+        <end pd="sound" id="9" />
+        <end pd="usb" id="14" />
     </channel>
 </system>

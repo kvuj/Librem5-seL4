@@ -1,16 +1,18 @@
 //! Touchscreen driver: FocalTech FT5x06 family on I2C3, two fingers. It also sets the
-//! brightness: that chip is on the same bus, which only one program may use at a time.
+//! brightness and passes on what is for the front camera: those chips are on the same bus,
+//! which only one program may use at a time.
 //! It has a lower priority than the display PD, so it starts after the display
 //! PD has powered the panel and set up I2C3.
 #![no_std]
 #![no_main]
 
-use l5os::imx::{board_revision, led_blue, led_green, light_on, pin, I2cResult, BACKLIGHT, GPIO1, I2C3};
+use l5os::imx::{board_revision, led_blue, led_green, light_on, pin, I2cResult, BACKLIGHT, FOR_CHIP, GPIO1, I2C3};
 use l5os::input::{ring, Fingers};
 use l5os::rt::{delay_ms, irq_ack, notify};
-use l5os::{pd, println};
+use l5os::{pd, println, sound};
 
 const FT5X06: u8 = 0x38;
+const FRONT_CAMERA: u8 = 0x20;
 const INT: u32 = 1 << 27; // GPIO1_27
 const GUI: usize = 0;
 const IRQ: usize = 1;
@@ -78,7 +80,11 @@ fn report(what: &str, done: I2cResult) {
 }
 
 /// The GUI asks for a brightness from 1 to 255, or 0 to sleep: no light and no touches.
-fn called(s: &mut State, [level, ..]: [usize; 3]) -> usize {
+fn called(s: &mut State, message: [usize; 3]) -> usize {
+    let level = message[0];
+    if level & FOR_CHIP != 0 {
+        return I2C3.serve(&[FRONT_CAMERA, sound::CHIP], message);
+    }
     if level == 0 {
         (s.asleep, s.fingers) = (true, Fingers::default());
         led_green(false);

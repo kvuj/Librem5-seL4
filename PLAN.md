@@ -118,6 +118,9 @@
 - [ ] 42. Maps app: draft, see Maps. Tested in QEMU, also with OpenStreetMap's real tiles. Not yet on the phone
 - [ ] 43. The time stays without Wi-Fi and after sleep (owner lost it, 2026-12-24), see Clock. Not yet on the phone
 - [x] 44. Control over USB (`tools/phone.py`) and stronger logging (owner, 2026-12-27), see USB debugging: works on the phone (2026-12-29)
+- [ ] 46. GPS driver and the own place in Maps (owner, 2026-12-29), see GPS. Tested in emulation, not yet on the phone
+- [ ] 47. Photo app and viewer for both cameras (owner, 2026-12-29), see Cameras. Both answer on the phone; drivers, app and viewer work on the phone; open: late starts and a slow viewfinder
+- [ ] 48. Modem: calls, SMS, MMS, and a call wakes the suspended phone (owner, 2026-12-29), see Modem. Calls with sound, SMS and waking tested in emulation, not yet on the phone. MMS: only a note that one came
 - [ ] 45. **Battery in sleep: a couple of percent per hour, too much for a day in a pocket** (owner, 2026-12-27). Next, together with the owner
 
 Later: volume buttons, sleep by itself, deeper sleep, release kernel.
@@ -138,7 +141,7 @@ The phone was very hot at idle (owner, 2026-12-24, with the system before the cl
 - "display: clocks" on the phone: ffc3fc7e 9204701c f07ea3ff ffffff87 ffffffff 7fffffff: 147 of 191 are on. **That is not the reason:**
   of those that Linux would switch off, only three small ones are open.
 - **Most likely reason (from the sources, not measured):** the memory ran at full speed, 800 MHz, also in sleep. Now `display.rs`
-  slows it down in sleep through the firmware (`src/memory.rs`), as Linux does at idle. The USB hub and the GPS are switched off for good.
+  slows it down in sleep through the firmware (`src/memory.rs`), as Linux does at idle. The USB hub and the GPS are switched off (since 2026-12-29 the GPS is on while Maps wants the place).
   Risk: if that firmware call hangs, the phone does not wake. Then hold the power button for ten seconds.
 - **To measure:** Settings > Battery says "Asleep .. mA" after a sleep without a cable, and the USB text "power: the last sleep used .. mA".
 - **Measured on the phone (2026-12-29, on the cable, Wi-Fi connected, USB debugging on, memory at 400 in sleep): awake 990 mA (3.6 W), asleep 634 mA
@@ -172,12 +175,12 @@ The phone was very hot at idle (owner, 2026-12-24, with the system before the cl
   idle and 0.2 ms more. That is the likely cause, not proved: **not yet on the phone**. To check: many wakes, and no "is stuck" in the log.
 - That is not enough for a day: see "Real suspend" below.
 - Reading a clock address that does not exist (0x30388280) stopped the whole phone; `phone.py` now refuses those.
-- The modem has no driver; only the cellular switch on the side turns it off. Compare a sleep with the switch on and off.
+- The modem has no driver, and its power pin was found low on 2026-12-29, so it is off whatever the switch says. See Modem.
 - Later: slow memory while awake too. USB debugging itself also keeps the USB part on.
 - Measured on the cable (2026-12-24): battery 43 to 45 C, about 700 mA into it. Without the cable not yet: read the
   lines "power:" after some minutes unplugged, awake and asleep, before changing more.
 
-## Real suspend (a plan from 2026-12-29, no code yet, not approved yet)
+## Real suspend (planned and begun 2026-12-29)
 Goal: processor off and the memory keeping itself while the phone is in the pocket. Now: about 8 % per hour (375 mA).
 Expected: 3 to 4 % per hour, a day to a day and a half. The best report found for PureOS on this phone is 3.2 % per hour with all switches
 off (owner's forum, June 2025); a Purism developer says 24 h with the modem on. Not measured by us. So: a day, not several.
@@ -189,7 +192,7 @@ off (owner's forum, June 2025); a Purism developer says 24 h with the modem on. 
 - After it the processor starts empty, in EL2 without MMU, at the address given (0x40000000 or higher). The devices' registers should stay: Linux restores only
   the processor's part of the interrupt controller.
 - It wakes only by interrupts told to the firmware before: call 0xC2000000 with 2, number, 1. The power button is number 4 (seL4 says 36).
-- seL4 14 has nothing for this. Our kernel comes built in the Microkit SDK, so it has to be built by us. Programs in user mode cannot
+- seL4 17 has nothing for this. Our kernel comes built in the Microkit SDK, so it has to be built by us. Programs in user mode cannot
   do it: they cannot save the kernel's registers, and cannot reach the power controller (GPC).
 - Everything else of the kernel and the programs is in memory and stays.
 
@@ -197,23 +200,90 @@ off (owner's forum, June 2025); a Purism developer says 24 h with the modem on. 
 1. *Measure first, with the kernel as it is.* A trial command: sleep as now, tell the firmware to wake by the button, call SYSTEM_SUSPEND with the
    address of a few instructions that only restart the phone. Battery charge before and after comes from the gauge, which counts by itself. 30 minutes without
    the cable. Shows whether the firmware's suspend works, whether the button wakes it, and what it uses. No downloads. **Stop if it is not below 5 % per hour.**
-2. *Build the unchanged kernel ourselves* and see that the phone behaves the same. Needs downloads (ask first): sources of seL4 and Microkit 2.4.0,
-   Arm's compiler, cmake, ninja, Python 3.12 with seL4's packages. No Rust crates.
-3. *A test firmware for QEMU*, about 100 lines: answers SYSTEM_SUSPEND by wiping the registers, waiting for the button and starting at the address.
-   QEMU itself does not have that call. Then `tests/imx.py` can check step 4 without the phone.
-4. *The kernel patch*, about 200 lines, in the SMC call (`src/arch/arm/object/smc.c`), only for SYSTEM_SUSPEND:
-   save the callee-saved registers, stack, EL2 (SCTLR, TCR, MAIR, TTBR0, VBAR, HCR, VTCR, VTTBR, TPIDR, CNTHCTL, CPTR, MDCR, timer), the running
-   program's EL1 and FPU registers, and the interrupt controller's ICC registers. TCR_EL2 and MAIR_EL2 are set by Microkit's loader, not by seL4: easy to miss.
-   On waking: a small table that maps the code 1:1 to switch the MMU on, restore, return from the call as if nothing had happened.
-5. *The programs.* Suspend only without the cable, 30 s after the screen went off (so a quick look stays as fast as now) and with no Wi-Fi
-   or storage work running. Before: memory back at full speed, Wi-Fi off. After: time from the clock chip, because the processor's
-   counter stops; Wi-Fi joins again. On the cable it stays the sleep of now, because `power.rs` watches the charging.
-6. *Measure* 8 hours without the cable, and 100 suspends one after the other.
+   **Done, on the phone (2026-12-29):** a trial program (gone since step 5), asked for with `tools/phone.py suspend`; it suspends 20 s after the cable is out. The firmware's suspend
+   works, the button wakes it, and the phone starts again by itself. 1404 s: 2123 to 2048 mAh, so **192 mA (182 to 203), 4.3 % per hour, about 23 hours**, half
+   of the 374 mA of normal sleep. Restarting is in it. Both side switches off; the USB part was still powered, because debugging was on. Below the limit
+   of 5 %, so the kernel work is worth it. For one trial only; to repeat for longer.
+   To read a trial: `phone.py log saved` right after the restart (before the phone saves again, then it is `log before`) ends with "gui: suspends at LOCAL
+   TIME, battery .. mAh"; `phone.py log` has "clock: ready, time kept: UTC" and the first "power: battery .. mAh".
+   Still open: what the 192 mA are. To try with the same trial: the USB part off, the audio and camera supplies off.
+2. *Build the unchanged kernel ourselves* and see that the phone behaves the same. **Done, also on the phone (2026-12-29, system `a7051d1c`):**
+   `kernel/build.py` fetches the pinned versions, builds the kernels of the phone and of both test machines in 9 s and compares each with the official one.
+   - Microkit 2.4.0 uses seL4 **17.0.0** (`62e345c`, its CHANGES.md); the manifest of tag 2.4.0 names an older one, which gives another kernel.
+   - The official kernel was built with GCC 15.2 (its debug data), ours with Arm's 12.2, which Microkit's DEVELOPER.md names. So the machine code cannot be
+     the same. The same are: compiler options, addresses, entry, all kinds of system instructions, and Microkit's five description files.
+   - All of `tests/gui.py` (227) and `tests/imx.py` (106) pass with it. See step 4 for how it is used.
+   - It names source files in its messages; the script takes this computer's folders out of them.
+3. *A test firmware for QEMU* that can suspend. **Done (2026-12-29):** `tests/firmware.rs`, for the emulated i.MX8M; it never gets onto the phone.
+   - It knows the calls that the phone's firmware gets from us: suspend, which interrupts may wake, restart, which processors are on. It comes back at the given
+     address in EL2 without MMU, with every register overwritten that the phone would lose, most of them with nonsense.
+   - `tests/firmware.py` checks it with a small program in place of seL4 (`tests/firmware_check.rs`, 9 checks). Without the overwriting that fails.
+   - `tests/imx.py` now starts both phones with it, which made two workarounds unnecessary, and has a third phone: the trial of step 1, from the request over
+     USB until it has restarted (109 checks, with the official kernel and with ours).
+   - **It cannot show:** caches (QEMU has none), the memory keeping itself, clocks and supplies, that the time stands still in suspend, and use of power.
+     Those need the phone.
+4. *The kernel patch.* **Done; the phone suspended and woke with it once (2026-12-29, system `2bd15667`), without a restart.** Easy to move to a newer seL4 (owner, 2026-12-29):
+   - `kernel/suspend.S` (155 lines) and `kernel/suspend.c` (71) are our own files, which seL4 does not have. `kernel/hooks.patch` changes 10 lines in two of its
+     files: the call in `smc.c`, and the list of sources. It fits seL4 15, 16, 17 and the newest of 2026-12-21, not 14 (only the hooks were tried, not a build).
+   - `kernel/build.py` has the versions in one place. It builds seL4 unchanged, compares that with the official kernel, adds the patch and builds again. It stops
+     if a hook does not fit, or if seL4 writes a register that suspend.S does not save. To update: change the version, run it, run the tests.
+   - The program asks the firmware for SYSTEM_SUSPEND as before. The kernel puts in its own address, saves 80 registers and those for floating point, and the call returns 0 after waking.
+     The time in suspend is not counted as anybody's work. If the processor's counter came back lower than before, it restarts the phone.
+   - To come back it needs a table of its own that maps 1 GB 1:1: seL4's window to physical memory is not executable. TCR_EL2 and MAIR_EL2 are from Microkit's loader.
+   - Not saved: virtual machines. For one processor in EL2 with GICv3; with another interrupt controller (QEMU's virt machine) the answer is "not known".
+   - `tests/kernel.py`: 5000 suspends in 10 s with all registers watched in two programs. It fails if the FPU is not restored. `tests/imx.py`: the whole
+     phone suspends twice and goes on (111 checks).
+   - It is what `build.sh` always uses (since 2026-12-29): `kernel/sdk` has our finished kernels, 290 kB each without debug data, and links to the Microkit SDK for the rest.
+     `kernel/build.py` writes that folder, so only who changes the kernel needs the compiler.
+   - Tried by the owner after a suspend: the screen, the button, USB and Wi-Fi come back. 100 short ones in a row were good. Not yet: long ones.
+   - Only the phone can show: caches, whether the counter and the devices' registers really stay, and use of power.
+5. *The programs.* **Written and tested in emulation; on the phone it suspended and woke by the cable once, with the way to wake that is now replaced (2026-12-29).** 30 s after the screen went off, without a cable, the phone suspends by itself.
+   - `wait_to_suspend` in `src/bin/gui/lock.rs` decides, once a second: Wi-Fi leaves its network and loses its power first, then the memory goes back to full speed.
+     With a cable it stays the sleep of before, because `power.rs` watches the charging.
+   - Three things wake it (`suspend` in `button.rs`): the power button, the charger chip's signal when a cable comes (GPIO3 3), and the clock chip's alarm (GPIO1 9),
+     which only the trial below uses. After a cable the screen stays off and charging is watched; 30 s after the cable is out it suspends again.
+     It does not suspend right after news from the charger or within a second of the button.
+   - Until `7fc908ad` the USB-C chip (GPIO1 10) was to wake it. On the phone (2026-12-29) that chip did not answer without a cable, also after 20 tries, and so
+     the phone did not suspend for 134 s; the second time it did, for 80 s, and the cable woke it. The charger's signal needs no question to a sleeping chip.
+     It does not come all the time (the 100 suspends of step 6). **To check on the phone:** that plugging in the cable wakes it.
+   - After waking: the time comes from the clock chip, Wi-Fi joins again. The time in suspend is counted (`suspended` in `src/battery.rs`), so that "power: slept"
+     and "Asleep .. mA" in Settings > Battery are right, the latter from ten minutes on.
+   - A note, contact, event or drawing that is open is copied first, to "Unsaved note" or "Unsaved drawing"; the copy goes when the phone wakes.
+   - Before each suspend the settings file counts one more failure, and after waking none. At three it stays with the normal sleep, and Settings > Battery has a
+     button to try again. An empty battery or ten seconds on the power button in suspend count too.
+   - A firmware that refuses is asked only once per start.
+   - `tools/phone.py suspend` now only makes it sleep now, and forgets the failures.
+   - Tests: the third phone in `tests/imx.py` (button, cable, by itself again), part "suspend" of `tests/gui.py`.
+6. *Measure* 8 hours without the cable, and 100 suspends one after the other. **100 of 100 woke on the phone (2026-12-29, system `94a17e07`); 9.8 hours without the cable too (2026-12-30), but see the damaged file below.**
+   - `tools/phone.py suspend 100`, with the cable in: the clock chip's alarm ends each suspend, about 10 s for one. The log has "gui: trial i of n, k woke".
+     Result: 100 times by the alarm, 4 to 5 s each, no restart, USB back each time, and the charger's signal never came by itself. All short ones, with the cable in.
+   - Without the cable, 2026-12-29 23:15 to 2026-12-30 09:03, one suspend of 35270 s, ended by the button: 78 to 37 %, 1880 mAh, so **192 mA, 4.2 % per hour,
+     about 23 hours from full**. The same as in the short measurement. The modem had no power. No restart, no failed wake, and the log in memory is whole.
+   - **Found then: the copy of the log on the storage, written after 100 suspends and just before the long one, is damaged:** about every fifth letter is wrong,
+     in pieces of 4 bytes at multiples of 4, never shifted, and no driver reported an error. The log of the start before, whose last part was also written by the
+     same program, is good, and so is the one in memory. So what is written after a suspend may be damaged: notes, settings, the directory. Reading the same bytes again gives the same.
+   - Also after suspends, twice of twice at the end of the log: Wi-Fi does not start ("LoadFailed, step 7, error 4"). It worked before them.
+     It gives up after 0.506 s and 2.013 s: these are the limits of `move_data` in `src/usdhc.rs` (0.5 and 2 s), not of `wait_clock` (3 s). So its data does not get through either.
+   - **Where it happens:** the storage controller (uSDHC) loses words that the processor writes into its buffer of 512 bytes. All 1921 wrong words after the first
+     block are the word that was written 512 bytes earlier (by chance it would be 1.4 %); the driver has no buffer of that size on the way, a file goes out in one piece from
+     the shared memory. It is not the FPU or the kernel. Both controllers, storage and Wi-Fi, have it, and Wi-Fi's was reset in between, so it is something they share.
+   - **Cause:** NXP's erratum ERR011232: the uSDHC's AHB_BUS and IPG_CLK must be in step, so both have to come from PLL 1. They do (`0x8900` = 0x11000000,
+     266 MHz; `0x9000` = 0x11000000, 133 MHz, IPG half of it), but from two different dividers of it, which suspend stops and starts again. One suspend was fine on
+     2026-12-29, so it probably depends on how they start. QEMU has no such clocks: only the phone can show it.
+   - **Shown on the phone, 2026-12-30,** in the same state after the suspends: Wi-Fi off and on failed as before (0.506 s, error 4). Then only `0x30388900` = 0x14000000
+     over USB, off and on: its firmware loaded, two times of two, each with all 743607 bytes read back and compared, and it connected. Not shown: files (nothing was compared
+     there), and that it stays right after more suspends with this setting.
+   - **Fix, in the code since 2026-12-30** (system `421e3d1b`, `build/keep/clock.img`): `clock_root(0x8900, 4, 1, 1)` in `Usdhc::main_storage`, the same 133 MHz output as AHB,
+     which is enough for 25 MB/s. And `Emmc::write` reads back everything it wrote: what differs is an error ("Could not save"), never silent. Only tested in emulation, where
+     the clock is seen but the fault cannot happen; `tests/emmc.rs` loses words on purpose. Files damaged before it stay damaged.
+   - **It works on the phone, 2026-12-30** (`421e3d1b`, clock set by itself): 100 suspends of about 5 s, 100 woke. Then `log saved`, 33269 letters, was the same as `log` in
+     every letter (before the fix about one of five was wrong), Wi-Fi's firmware loaded at the first try and it connected. The log of the start before, written when the clock
+     was set over USB, is whole too. Not tried again yet: a suspend of hours.
 
 **Risks:**
 - The saving is smaller than hoped, because the rest of the board stays on. Step 1 tells before the large work.
 - It does not wake: hold the power button for ten seconds. What was not saved is lost, so notes are written before suspending.
-- Errors of the kernel patch are silent and rare ones are hard to find. After three failed wakes in a row the phone should stop using it by itself.
+- Errors of the kernel patch are silent and rare ones are hard to find. After three failed wakes in a row the phone stops using it by itself.
 - It is then no longer exactly the seL4 that others test. The patch must stay small, and only a program with the right to call the firmware reaches it.
 - Whoever builds this project needs our kernel: put the patch and the built kernel in the repository (GPL-2.0, as ours).
 - While suspended there is no Wi-Fi. Nothing uses it then today. Calls, one day, need the modem's interrupt as a second one that wakes.
@@ -243,6 +313,15 @@ off (owner's forum, June 2025); a Purism developer says 24 h with the modem on. 
   roles are reversed, sends `DISC` with one second, which connects again (once per start at most). Source: TI SLVUAN1A. Not in the manual: whether changing PortInfo
   interrupts a connection that is there. The phone can not power or read USB sticks and keyboards then; we have no driver for that anyway.
 
+- **The USB-C chip did not start: no charger, no computer, until a restart with the cable in (found 2026-12-29, corrected; since then it comes back on the phone).** Seen after the
+  first suspend with our kernel, but not caused by it: it began when the cable was pulled, 20 s before, and also happened in a start without any suspend. The log
+  says "USB-C chip 420000": 0x42 = 'B', mode BOOT.
+  - After a start with the cable the chip runs on the cable's power (register 0x2d has 1d, bit 2). Without the cable it starts anew, and reads its firmware from
+    the flash chip that also has the Wi-Fi firmware. The processor holds those wires (pins 0x303301f4 to 0x200 had route 0, which our programs had not set in that start), so it
+    cannot. It can only while the processor is off. That this is the reason is concluded from these facts, not proven.
+  - Now: `clock.rs` frees the wires at the start, and `nor.rs` after each use. The chip is told `DBfg` once, to take the phone's power, as Linux does for a sister chip.
+    If it is in BOOT it gets `GAID`, a restart, every ten seconds. Nothing is ever written to the flash chip.
+
 ## Clock
 - The owner lost the time after sleep and with Wi-Fi off (2026-12-24). **The cause is not proved.** The chip itself kept its time over all 14
   restarts that we have logs of. Weak in our code: when one reading of the chip failed, there was no time; when a chip held the bus
@@ -271,8 +350,85 @@ A draft. Vector tiles (Shortbread, up to zoom 14) from OpenStreetMap, drawn by t
   later the server refused all further connections (probably a block for some time). Trials with the real servers: one machine, one search.
 - OpenStreetMap's tile policy: https://operations.osmfoundation.org/policies/vector/. Its name is on the map, no tiles are fetched ahead, we send
   our own User-Agent (without a contact address). Open: it asks for a cache of up to seven days; ours is only in memory, until the restart.
-- Missing: swipe that glides on, own position, routes, letters outside Latin (English name, or none), files for offline use.
+- Missing: swipe that glides on, routes, letters outside Latin (English name, or none), files for offline use.
 - QEMU: the middle mouse button is a second finger. `tests/gui.py` uses its own server and root (`tests/https.py`), never OpenStreetMap's.
+
+## GPS
+`src/bin/gps.rs` (the chip, UART 2, 9600 baud, GPIO3 12 is its power) and `src/gps.rs` (reads its text, NMEA; shared memory with the GUI).
+- It has power only while the map is open and after "GPS" was pressed; leaving the map or sleep ends that. Nothing is sent to the chip.
+- The map goes to the place when it is first known, then only the dot moves. "within .. m" is an estimate: 5 m times the chip's HDOP.
+- The place is never written to the log, only that it is known. It reaches the GUI only, not `maps`; but the map's server sees which tiles are fetched.
+- Each start is a cold one: outdoors it can take some minutes. Assistance data from the internet would help; not planned.
+- The driver takes 16 letters per interrupt, so the last few lie until the next second. The UART's "ageing" interrupt would avoid that, but QEMU's never ends.
+- QEMU: `qemu_clock.rs` plays a place after three seconds. `tests/imx.py` sends real lines to the real driver (on UART 3 there).
+
+## Cameras
+Found on the phone (2026-12-29), with the camera switch on (GPIO4 1 reads 1): the rear one says 30c6 (Samsung S5K3L6XX, 13 MP, I2C4 0x2d), its focus motor
+answers (DW9714, I2C4 0x0c), and the front one answers (Hynix HI846, 8 MP, I2C3 0x20).
+- `src/bin/camera.rs` (power, sensor, MIPI receiver, CSI bridge), `src/camera.rs` (settings of the sensors, shared memory), `src/photo.rs` (raw picture to
+  colors, light, white balance, the file), `src/bin/gui/camera.rs` (the app and the viewer).
+- Power for both: GPIO1 0. Reset, low: GPIO1 25 front, GPIO1 26 rear. The front one also needs GPIO5 4 high. Clock: 25 MHz, CLKO2 on GPIO1 15 (mux 6).
+  Two lanes each: front on CSI1, rear on CSI2. The sensors are on the buses of `touch` and `power`, which pass on only what is for them (`Bridge`).
+- The sensors give half of their size: rear 2104x1560, front 1632x1224. Photos are saved as QOI (owner, 2026-12-29: simpler than JPEG).
+- The cameras have power only while the app is open.
+- **To check on the phone:** that pictures come at all, colors, which side is up, how many pictures a second, focus. In the log: "camera: Rear is on",
+  "off after .. pictures, .. times too late".
+
+**First try on the phone, 2026-12-30** (`421e3d1b`, camera switch on): neither camera gives a picture yet.
+- Rear: the sensor answers and takes its settings ("Rear is on"), but nothing comes over the lines: receiver 0x10c = 8, all others 0, writer 0x80014000 and similar.
+- "Turn" to the front camera stopped the **whole phone**: not even the USB program answers since, and it did not come back by itself. The front one was
+  never seen. The last log lines are lost with the memory. It happens while the rear one goes off or the front one on. To look at first: the firmware's loop that waits for a power
+  domain (`imx_gpc_pm_domain_enable` in TF-A, no time limit), and accesses to a receiver without clock or power (`picture` reads STATUS before it knows that its camera is on).
+- **Cause of the freeze, found on the phone:** the writer's register CR18 has 0x2d000 after a reset. Linux keeps these bits, we wrote zeros over them. Bits 12 to 15 (HPROT) tell the bus
+  what kind of access a write is. With zeros the first pixels on their way to memory stopped the bus, also with all interrupts off. With the bits put back over USB the rear camera wrote
+  65 pictures and went off without trouble. Both cameras had this fault.
+- **Cause of "no pictures", rear:** its pixel clock was 200 MHz, the front one's value. The sensor sends 269 million pixels a second; Linux uses 333 MHz. With it, 30 pictures a second arrive.
+- Also changed: `picture` no longer reads from a receiver that is off, the sensor stops before its receiver, the rear one's line length is set. `tests/imx.py` checks both causes.
+- Not the cause, but seen: the bus to memory (NOC, `0x30388d00` = 0x11000001) runs at 400 MHz, 800 in Linux. Reading the watchdog's registers without its clock (gate 83) stops a program.
+- **With the fix on the phone** (system `5668c354`, `build/keep/camera.img`), about 45 starts and changes between both cameras: no freeze. The front one gives a sharp, upright picture at each of its few
+  starts, a bit too green when a bright window is in it. The rear one gives a good, upright picture in natural colors, **but at about half of its starts an empty one**, dark green and exactly the same each
+  time, until it is started again.
+- **Cause of the empty picture:** the pins of both reset lines had function 0 (network) instead of 5 (GPIO), so the resets never reached a sensor. On the phone the rear one still answered "in reset", and
+  its registers kept values from before; with function 5 it stops answering in reset. So how it started was chance. Fixed in `5d984c73` (`build/keep/camera2.img`), on the phone since 2026-12-30.
+  All other pins in the drivers were compared with Linux's table: only these two were wrong. `tests/imx.py` checks them now.
+- Seen on the phone: focus is sharp, a photo is saved and opens in the viewer.
+- With `5d984c73`: 24 of 26 starts of the rear one from Home showed a picture within 2 s, and 6 of 6 after turning. The dark green picture did not come back.
+- **Open: the rear one sometimes starts late.** In the other two starts nothing had arrived after 2 s. The first picture takes 0.06 to over 1.5 s, and meanwhile the receiver's buffer overflows
+  about once for each picture ("times too late" in the log). It was not so while the resets did not work. Not looked for yet: the speed of the memory bus, the order of the start.
+- **Viewfinder: 6 pictures a second.** The sensor sends 30. The camera program works 92 % of the time, about 140 ms for each picture, nearly all in `Raw::preview`; showing it takes the GUI 1.5 %.
+  Idea, tried only on the Mac: work out half as many pixels each way and draw each as four: 8 times faster there. Then `opt-level` 3 (2 times faster there), then NEON. A GPU driver is much more work.
+
+## Modem
+BroadMobi BM818, USB 2020:2060, behind a USB hub (0424:2640, power GPIO1 14) on the second USB controller (0x38200000, irq 73).
+Off as it comes: Settings > Mobile network. Without that the modem has no power, as before.
+- `src/host.rs`: USB host for one hub and one device on it. It accepts only this modem. `src/bin/modem.rs`: power, and the letters from and to it.
+  `src/modem.rs`: the commands (3GPP TS 27.007 and 27.005) and what the GUI sees. `src/sms.rs`: messages. `src/bin/gui/phone.rs`: calls and Messages.
+- Pins: power GPIO3 18, reset GPIO3 1, GPIO3 16 and 13 switch the radio off; it wakes the phone with GPIO3 15, low. Switch: GPIO4 0.
+- Sleep: the modem stays on by itself, USB and the hub are off. Its line ends a suspend (`button.rs`), the GUI connects to it, and a call shows over the lock
+  screen. If nobody answers the phone sleeps again. If the line is low all the time, the phone can not suspend: "no suspend now, because of the modem".
+- Messages stay in the modem until the GUI has saved them, so none is lost by a restart. Long ones are joined.
+- The log has neither numbers nor texts nor the card's PIN. Messages on the phone are not encrypted.
+- Ports 1 and 2 of the modem are used for commands, as Linux's `option.c` names them. No manual of the BM818's own commands was found.
+- **Power:** all measurements until 2026-12-30, also the 192 mA in suspend, are without the modem. To measure: Mobile network on and off, in suspend.
+
+### Sound of calls
+`src/bin/sound.rs` carries it between the chip (WM8962, SAI2) and the modem (SAI6), without DMA: an interrupt each 0.7 ms and only in a call. So it has the highest
+priority, 35, and does nothing before a call. `src/sound.rs`: the chip's settings, and a store of 3 ms between the two clocks, which leaves out or repeats
+single moments, because both give their own clock. The modem program sets the chip up, over the bus of `touch`.
+- Ringing: a tone on the loudspeaker, and the vibrator (PWM 1) every other second, also if the sound chip fails.
+- In a call: the speaker at the ear and the microphone, both 48 kHz; "Loud" changes to the loudspeaker. Headphones and volume buttons: not yet.
+- The chip keeps its power after the first call, as in Linux, but is reset and has no clock.
+- After each call the log has "sound: .. ms of the chip, loudest .., .. ms of the modem, loudest .., .. moments changed, .. times late". 0 ms: that side gives
+  no clock. Loudest 0: it gives silence.
+- **To check on the phone:** all of it. Whether the modem needs a command to give sound is not known. No echo is removed, so "Loud" may echo for the other end.
+
+### MMS, not written
+An MMS arrives as a message that says where to get it. That needs mobile data (another protocol with the modem, QMI, and our own address on that network), the
+operator's access point and server, and to read the pictures: mostly JPEG, for which we have no reader. Until then Messages says that one came.
+
+## Home screen
+A finger that stays 0.6 s on a tile lifts it (`src/bin/gui/home.rs`); the others make room while it moves, and the order is saved when it is let go. It is in the file "Settings", one byte for each
+app, its place in `APPS` from 1 on. New apps go to the end of `APPS`. An older system does not know the longer file and starts with the usual settings, also without the passcode.
 
 ## Lock screen
 - `src/bin/gui/lock.rs`. Three more pictures in memory: the app behind, the lock screen and the passcode screen. Swiping copies
@@ -448,20 +604,15 @@ Goal (owner, 2026-12-24): the owner no longer has to describe or type what the p
   system into memory without writing anything. Not tried.
 
 ## Next step
-1. **On the phone:** does Wi-Fi stay for hours, and in sleep? We do not change to another access point while connected: when the signal
-   goes, the connection ends and we join again.
-2. If it ends, read the text: "wifi: possible" (all access points of the network), "joining", and after a failure the events with status and reason.
-   The reason of event 12, 11, 5 or 6 says why the router ends the connection (802.11 reason codes: 4 idle, 12 pushed to another
-   access point, 34 our answers do not arrive); the status of event 3 or 7 why it refuses (17 full, 30 try again later, 82 pushed).
-3. Then what is still open above: power menu, LEDs in sleep, battery screen, a clean picture after waking.
-4. Heat: "Asleep .. mA" in Settings > Battery after some minutes of sleep without a cable, cellular switch on and off.
-   Clock: is the time still there after sleep with Wi-Fi off? Maps: "maps: drawn in", and how it feels.
-5. Does charging start each time the cable is plugged in? "clock: USB-C roles" in the USB text says what was changed. Again not noticed: "Details", see Charging.
-6. **First: battery in sleep** (45 above). Install the new version, then `tools/phone.py`: `work`, `measure`, `sleep 120` with Wi-Fi on and
-   off, the cellular switch on and off, and a sleep without the cable, whose numbers are then in `log` ("power: slept"). USB debugging itself keeps
-   the USB part on, so compare with it off as well (Settings > Battery).
+1. Files and Wi-Fi after a suspend: cured in `421e3d1b`, which the phone has (step 6 of Real suspend). At the next long suspend: compare `log saved` with `log` again.
+2. Cameras: the rear one gives no picture, and "Turn" stops the whole phone (see Cameras); both found and fixed on 2026-12-30. The rear picture was empty at about half of its starts: fixed in `5d984c73`, seen on the phone. Open: it sometimes starts late, and the viewfinder is slow. The home screen with movable tiles is in `b90ca67d` (`build/keep/tiles.img`), not on the phone yet; it has the same camera fault.
+3. Modem, with a SIM card and the cellular switch on: Settings > Mobile network > Turn on. Log lines "modem:"; "2020:2060 is there" means that USB works, "Ready"
+   that it has a network. Then a message, a call in each direction, the line "sound:" after it, and a call while the phone is suspended.
+4. The same suspend with Mobile network on and off: what the modem costs. If "no suspend now, because of the modem" comes all the time, its line needs work.
+5. Then: MMS, headphones, volume buttons in calls.
+6. Wi-Fi that ends: read "wifi:" lines; the status and reason numbers are those of 802.11 (4 idle, 12 pushed to another access point, 17 full, 30 try again later).
 
-No answer from the Wi-Fi card means: look at the switch on the side first (it must be off for flash mode).
+No answer from the Wi-Fi card means: look at the switch on the side first (it must be off for flash mode). Since 2026-12-29 the driver looks for the card every 15 s while the screen is on, so the switch can go on later. The slot's own pin is no help: it says "empty" with a card too.
 The phone starts from its own storage with our loader, not from SD cards.
 
 ## What is tested, and what is not
@@ -493,6 +644,10 @@ The phone starts from its own storage with our loader, not from SD cards.
 | Memory slowed down in sleep | Order of the firmware calls (`tests/memory.rs`), an emulated i.MX8M Mini without that firmware. **Not on the phone** |
 | Time without the chip, freeing the bus, setting the chip | Computer (`tests/rtc.rs`), setting it in QEMU. **Not on the phone**; writing to the real chip only at a first start |
 | Maps | Signatures against a second implementation (`tests/ecdsa.py`), TLS against OpenSSL (`tests/tls.sh`), TCP with loss (`tests/tcp.rs`), tiles (`tests/map.rs`), the app in QEMU (`tests/gui.py`), its packets through the phone's Wi-Fi driver with a simulated chip (`tests/brcm.rs`). **Not on the phone** |
+| GPS | Its text, also damaged (`tests/gps.rs`), the driver with a real UART in emulation (`tests/imx.py`), the map in QEMU (`tests/gui.py maps`). **Not on the phone** |
+| Cameras | Settings of sensors and receivers (`tests/imx.py`), pictures (`tests/photo.rs`, `tests/qoi.py`), app and viewer in QEMU (`tests/gui.py camera`). On the phone: both cameras, focus, a photo, the viewer |
+| Modem: calls and SMS | Known messages and damaged ones (`tests/modem.rs`), a pretend phone network with its own code for messages (`tests/network.py`) behind an emulated USB hub (`tests/imx.py`) and in QEMU (`tests/gui.py phone`). **Not on the phone** |
+| Sound of calls | Two clocks that differ (`tests/sound.rs`), registers and what the chip is told (`tests/imx.py`). No sound was ever heard. **Not on the phone** |
 | Lock screen, passcode, themes | Tested in QEMU (`tests/gui.py`, `tests/theme.rs`). **Not on the phone** |
 | Clock app, draw, notes, phone, contacts, calendar, files, disk, settings | Tested in QEMU only (`tests/gui.py`, `tests/date.rs`) |
 | seL4 boot, runtime, GUI, touch handling | Tested in QEMU (`tests/gui.py`) |
@@ -614,3 +769,12 @@ The phone starts from its own storage with our loader, not from SD cards.
   under the same load, were good. Cause not known; if it happens again the test prints the log.
 - 2026-12-27: Control over USB, 256 KB log with times, log on the storage, processor time per program, and a real partition editor. The storage program's
   stack was too small for the editor (it crashed at the start in QEMU): now 1 MB.
+- 2026-12-29: The phone woke by the cable, but at times did not suspend: replaced the USB-C chip's signal by the charger's. Trial of many suspends with the clock
+  chip's alarm. GPS and the place in Maps. In emulation the first GPS driver stopped all programs of lower priority: an interrupt that never ended.
+  Version `94a17e07` (on the phone since the same evening; GPS not tried there): `tests/imx.py` 122, `tests/gui.py` 237, `tests/kernel.py` 6, `tests/firmware.py` 9 checks good.
+- 2026-12-30: Cameras with app and viewer, modem with calls, SMS and waking, sound of calls. All in emulation only. Version `f3d83c57`: `tests/imx.py` 160,
+  `tests/gui.py` 282 checks good. The phone still has `94a17e07`; its 9.8 hours are done, see step 6 of Real suspend.
+- 2026-12-30: 9.8 hours of suspend: 192 mA. Damaged files and no Wi-Fi after suspends: cause found (bus clock of the uSDHC), shown over USB, fix and read-back in `421e3d1b`. All tests in emulation ok.
+- 2026-12-30: Tiles of the home screen can be moved. `tests/gui.py home` is new; all parts and `tests/imx.py` ok. Cameras tried on the phone: no picture, and turning stops it.
+- 2026-12-30: Camera fault found on the phone with a test version: wrong pixel clock for the rear one, and lost access bits that froze the phone. Rear pictures reach memory. Fixed in `5668c354`.
+- 2026-12-30: Empty rear picture: the reset pins had the wrong function. Fixed in `5d984c73`; `tests/imx.py` 166, `tests/gui.py camera` 23, photo and QOI tests ok.

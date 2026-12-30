@@ -35,8 +35,8 @@ const ASKED: u32 = 1;
 const ANSWERED: u32 = 2;
 
 /// The programs that can be asked, with their channel in `usb`.
-const PROGRAMS: [(&str, usize); 9] =
-    [("gui", 1), ("touch", 2), ("storage", 3), ("wifi", 4), ("display", 5), ("clock", 6), ("power", 7), ("button", 8), ("maps", 9)];
+const PROGRAMS: [(&str, usize); 13] =
+    [("gui", 1), ("touch", 2), ("storage", 3), ("wifi", 4), ("display", 5), ("clock", 6), ("power", 7), ("button", 8), ("maps", 9), ("gps", 11), ("camera", 12), ("modem", 13), ("sound", 14)];
 
 // ---- The side of the programs ----
 

@@ -17,4 +17,4 @@ exec qemu-system-aarch64 -machine virt,virtualization=on -cpu cortex-a53 -m size
     -drive if=none,id=disk,format=raw,file=$disk -device virtio-blk-device,drive=disk \
     -device virtio-serial-device,bus=virtio-mmio-bus.20 -chardev socket,id=usb,path=build/qemu/usb,server=on,wait=off -device virtconsole,chardev=usb \
     -netdev user,id=net -device virtio-net-device,netdev=net \
-    -device ramfb -serial mon:stdio "$@"
+    -device ramfb -serial mon:stdio -serial unix:build/qemu/modem,server=on,wait=off "$@"

@@ -8,20 +8,20 @@ use core::fmt;
 // Capability slots that Microkit gives every PD (see microkit.h).
 const INPUT_CAP: usize = 1;
 const REPLY_CAP: usize = 4;
-const SMC_CAP: usize = 7;
+pub const SMC_CAP: usize = 7;
 const NOTIFY_CAP: usize = 10;
 const ENDPOINT_CAP: usize = 74;
 const IRQ_CAP: usize = 138;
 
 // System call numbers (see sel4/syscall.h).
-const SYS_CALL: isize = -1;
+pub const SYS_CALL: isize = -1;
 const SYS_SEND: isize = -5;
 const SYS_RECV: isize = -7;
 const SYS_PUTCHAR: isize = -12;
 
 // From invocations_all.json.
 const LABEL_IRQ_ACK: usize = 31; // IRQAckIRQ
-const LABEL_SMC: usize = 47; // ARMSMCCall
+pub const LABEL_SMC: usize = 47; // ARMSMCCall
 
 /// Symbols the Microkit tool fills in when it builds the system image.
 #[allow(non_upper_case_globals)]
@@ -117,12 +117,16 @@ pub fn firmware_call(args: [usize; 4]) -> usize {
 /// What the GUI asks the button's program for.
 pub const OFF: usize = 1;
 pub const RESTART: usize = 2;
+pub const SUSPEND: usize = 3;
 
-/// Switch the phone off or restart it, as Linux does. It returns only if that did not work.
+/// Switch the phone off or restart it, as Linux does: it returns only if that did not work. Or suspend it: 0 after
+/// waking, or the error of the firmware (-1: it does not know this).
 pub fn switch_off(what: usize) -> usize {
     match what {
         OFF => firmware_call([0x8400_0008, 0, 0, 0]),
         RESTART => firmware_call([0x8400_0009, 0, 0, 0]),
+        // Our kernel puts in its own address (kernel/suspend.c). With seL4's own, the firmware refuses this one.
+        SUSPEND => firmware_call([0xc400_000e, 0, 0, 0]),
         _ => 0,
     }
 }

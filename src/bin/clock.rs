@@ -5,12 +5,12 @@
 #![no_main]
 
 use core::mem::replace;
-use l5os::charger::{self, device_only, is_reversed, ROLES};
+use l5os::charger::{self, device_only, is_reversed, usb_c_needs, ROLES};
 use l5os::imx::{clock_root, free_i2c1, gate_on, I2cError, I2C1};
 use l5os::mmio::Regs;
 use l5os::rt::{irq_ack, notify, now_us, wait_us};
 use l5os::rtc::{self, Clock};
-use l5os::{pd, println};
+use l5os::{nor, pd, println};
 
 const CHIP: u8 = 0x68;
 const FLAGS: u8 = 0x0f;
@@ -20,6 +20,7 @@ const TIMER: Regs = Regs(0x302d_0000); // GPT1
 const RESET: u32 = 1 << 15;
 const CONTROL: u32 = 4 << 6 | 1 << 3 | 1 << 1; // 32768 Hz, also while the processor waits, from 0
 const GUI: usize = 0;
+const MODEM: usize = 5;
 const IRQ: usize = 1;
 const POWER: usize = 2;
 const BUTTON: usize = 3;
@@ -30,6 +31,7 @@ const SET: usize = 3;
 struct State {
     port: usize, // what `port` said last
     again: bool, // see `keep_roles`
+    told: bool,  // see `keep_running`
     clock: Clock,
     silent: bool, // the chip does not answer
     lost: u32, // seconds until the chip can be told that we know that it was without power
@@ -89,11 +91,33 @@ fn port() -> usize {
     }
 }
 
+const COMMAND: u8 = 0x08;
+
+/// See `usb_c_needs`. `told`: it runs, and has been told what it needs since it started. `new`: it was in another mode before.
+fn keep_running(port: usize, told: &mut bool, new: bool) -> Result<(), I2cError> {
+    let mode = (port >> 16) as u8;
+    let mut flags = [0; 2];
+    if mode == b'A' && *told {
+        return Ok(());
+    }
+    I2C1.read(USB_C, 0x2d, &mut flags)?;
+    let needs = usb_c_needs(mode, flags[1]);
+    if let Some(command) = needs {
+        // If it does not help, this comes again every ten seconds; saying it once is enough.
+        if new {
+            println!("clock: USB-C chip has flags {:02x}, gets {}", flags[1], core::str::from_utf8(command).unwrap_or(""));
+        }
+        let [a, b, c, d] = *command;
+        I2C1.write(USB_C, COMMAND, &[4, a, b, c, d])?;
+    }
+    *told = mode == b'A';
+    Ok(())
+}
+
 /// Let the phone always be the side that is charged and the computer's device, see `device_only`. The
 /// chip forgets this when it is without power. `again`: may it still connect again? Only once, so that
 /// a chip that does not follow is not disconnected all the time. Source for the commands: TI SLVUAN1A, 4.4.1.
 fn keep_roles(port: usize, again: &mut bool) -> Result<(), I2cError> {
-    const COMMAND: u8 = 0x08;
     const DATA: u8 = 0x09;
     const WORKS: u8 = b'A';
     if (port >> 16) as u8 != WORKS {
@@ -115,9 +139,25 @@ fn keep_roles(port: usize, again: &mut bool) -> Result<(), I2cError> {
     Ok(())
 }
 
+/// Wake the phone from suspend after so many seconds (button.rs), or not at all with 0. Source: rtc-m41t80.c.
+fn alarm(state: &mut State, seconds: usize) -> Result<(), I2cError> {
+    const ALARM: u8 = 0x0a;
+    const ON: u8 = 1 << 7;
+    let mut flags = [0];
+    I2C1.write(CHIP, ALARM, &[0])?;
+    I2C1.read(CHIP, FLAGS, &mut flags)?; // this also takes back the last alarm
+    if seconds > 0 {
+        let [_, second, minute, hour, _, day, month, _] = rtc::encode(state.time() + seconds);
+        I2C1.write(CHIP, ALARM + 1, &[day, hour, minute, second])?;
+        I2C1.write(CHIP, ALARM, &[ON | month])?;
+    }
+    Ok(())
+}
+
 /// How many mA the cable may give.
-fn cable(State { port: last, again, .. }: &mut State) -> usize {
+fn cable(State { port: last, again, told, .. }: &mut State) -> usize {
     let now = port();
+    let _ = keep_running(now, told, now >> 16 != *last >> 16);
     let _ = keep_roles(now, again); // if the chip does not answer, `port` says so
     if now != *last {
         println!("clock: USB-C chip {now:06x}");
@@ -145,8 +185,9 @@ fn init() -> State {
     gate_on(23);
     gate_on(15); // GPIO5, for `free_i2c1`
     I2C1.init();
+    nor::release();
     println!("clock: supplies {}", if supplies().is_ok() { "of unused parts are off" } else { "stay as they are" });
-    let mut state = State { port: !0, again: true, clock: Clock::default(), silent: false, lost: 0 };
+    let mut state = State { port: !0, again: true, told: false, clock: Clock::default(), silent: false, lost: 0 };
     match start() {
         Ok((kept, dip)) => {
             state.lost = if dip { 5 } else { 0 };
@@ -196,15 +237,18 @@ fn notified(state: &mut State, ch: usize) {
         notify(POWER);
         notify(BUTTON);
         notify(WIFI);
+        notify(MODEM);
     }
 }
 
 fn called(state: &mut State, [what, time, _]: [usize; 3]) -> usize {
     const CABLE: usize = 1;
     const PORT: usize = 2;
+    const ALARM: usize = 4;
     match what {
         CABLE => cable(state),
         PORT => port(),
+        ALARM => alarm(state, time).is_ok() as usize,
         SET => {
             state.set(time);
             1

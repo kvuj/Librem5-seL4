@@ -1,12 +1,14 @@
 //! Sleep, the lock screen that a finger pushes up, and the passcode. The passcode keeps
 //! curious people out. It is no encryption: who opens the phone can read the storage.
 
-use crate::{Gui, Screen, DISPLAY, TOUCH};
+use crate::text::Text;
+use crate::{paint, Gui, Screen, Subject, CLOCK, DISPLAY, DOCUMENTS, MODEM, POWER_MENU, TOUCH, WIFI};
 use core::mem::take;
-use l5os::battery;
+use l5os::battery::{self, Battery};
 use l5os::gfx::{copy, draw_on, fill, show, HEIGHT, SCREEN};
-use l5os::rt::{call, now_us};
-use l5os::{println, store};
+use l5os::rt::{call, notify, now_us, SUSPEND};
+use l5os::store::Name;
+use l5os::{modem, println, store, wifi};
 
 // Pictures beside the screen, see `draw_on`.
 const VISIBLE: usize = 0;
@@ -15,8 +17,13 @@ const LOCK: usize = 2;
 const PAD: usize = 3;
 
 pub const DIGITS: usize = 4;
+/// The answer of button.rs if the modem has ended the suspend.
+const MODEM_WAKES: isize = 2;
 const TRIES: u32 = 5; // then wait
 const WAIT: u64 = 30_000_000; // microseconds
+
+/// After so many suspends in a row that did not wake, the phone stays with its normal sleep.
+pub const FAILURES: u8 = 3;
 
 /// What the passcode is asked for.
 #[derive(Clone, Copy, PartialEq)]
@@ -30,6 +37,12 @@ pub enum Step {
 
 pub struct Lock {
     asleep: bool,
+    waited: u32,   // seconds of sleep without a cable
+    refused: bool, // the firmware does not suspend
+    resumed: bool, // since the last second
+    trials: u32,   // that are left, of `asked`; `woken` came back
+    asked: u32,
+    woken: u32,
     app: Screen, // what is behind
     form: Option<crate::keyboard::Form>,
     finger: Option<(i32, u64)>, // where and when it touched the lock screen
@@ -46,6 +59,12 @@ pub struct Lock {
 impl Lock {
     pub const NEW: Lock = Lock {
         asleep: false,
+        waited: 0,
+        refused: false,
+        resumed: false,
+        trials: 0,
+        asked: 0,
+        woken: 0,
         app: Screen::Home,
         form: None,
         finger: None,
@@ -85,14 +104,22 @@ impl Gui {
 
     /// The power button.
     pub fn power_button(&mut self) {
+        self.hide_call(); // it comes back when the screen is on
         if take(&mut self.lock.asleep) {
             battery::shared().set_asleep(false);
+            (self.lock.waited, self.lock.resumed, self.lock.trials) = (0, false, 0);
             println!("gui: awake");
             self.show_lock();
             call(DISPLAY, [1, 0, 0]);
             call(TOUCH, [self.settings.brightness as usize, 0, 0]);
+            self.switch_drivers();
+            if modem::shared().call() != modem::Call::None {
+                self.show_call();
+            }
         } else {
             self.lock.asleep = true;
+            self.stop_gps();
+            self.close_camera();
             call(TOUCH, [0; 3]);
             self.show_lock();
             fill(SCREEN, 0);
@@ -103,9 +130,125 @@ impl Gui {
         }
     }
 
+    /// The computer asks for a real suspend: sleep now, and try it again if it did not work before. With `trials`, suspend so
+    /// many times for some seconds, also with a cable.
+    pub fn ask_suspend(&mut self, trials: u32) {
+        if !self.lock.asleep {
+            self.power_button();
+        }
+        (self.lock.refused, self.settings.failed) = (false, 0);
+        (self.lock.trials, self.lock.asked, self.lock.woken) = (trials, trials, 0);
+    }
+
+    /// Once a second in sleep: after a while without a cable the phone really suspends. With one, the power program has to
+    /// watch the charging.
+    pub fn wait_to_suspend(&mut self) {
+        const WAIT: u32 = 30;
+        if take(&mut self.lock.resumed) {
+            call(DISPLAY, [3, 0, 0]);
+        }
+        if modem::shared().call() != modem::Call::None {
+            self.lock.waited = 0;
+            return;
+        }
+        let trial = self.lock.trials > 0;
+        let battery = battery::shared().get().filter(|b| trial || !b.plugged());
+        let Some(battery) = battery.filter(|_| !self.lock.refused && self.settings.failed < FAILURES) else {
+            self.lock.waited = 0;
+            return self.switch_drivers();
+        };
+        self.lock.waited += 1;
+        if self.lock.waited < if trial { 3 } else { WAIT } {
+            return;
+        }
+        // Wi-Fi leaves its network first. It comes back with a cable or when the phone wakes.
+        if wifi::shared().state() != wifi::State::Off {
+            if wifi::shared().wanted() {
+                wifi::shared().set_wanted(false);
+                notify(WIFI);
+            }
+            return;
+        }
+        // The modem goes on by itself, and USB gets no power.
+        if !matches!(modem::shared().state(), modem::State::Off | modem::State::SwitchedOff | modem::State::Quiet) {
+            if modem::shared().set_wish(modem::Wish::Quiet) {
+                notify(MODEM);
+            }
+            return;
+        }
+        // After "not now" the power program has to look for a cable first, which it does every ten seconds.
+        self.lock.waited = if self.suspend(battery) || trial { 0 } else { WAIT - 15 };
+    }
+
+    /// False if it was not the time for it.
+    fn suspend(&mut self, battery: Battery) -> bool {
+        const ALARM: usize = 4;
+        if self.lock.trials > 0 && call(CLOCK, [ALARM, 5, 0]) != Some(1) {
+            println!("gui: no trial, because the clock chip has no alarm");
+            self.lock.trials = 0;
+            return false;
+        }
+        call(DISPLAY, [2, 0, 0]);
+        // If it does not wake, only what is in the storage stays.
+        let copy = self.keep_unsaved();
+        self.settings.failed += 1;
+        self.write_settings();
+        let start = self.time();
+        println!("gui: suspends at {start:?}, battery {} %, {} mAh", battery.percent, battery.left);
+        store::save_log();
+        let answer = call(POWER_MENU, [0, SUSPEND, 0]).unwrap_or(!0) as isize;
+        let seconds = start.zip(self.time()).map_or(0, |(start, end)| end.saturating_sub(start));
+        battery::shared().add_suspended(seconds as u32);
+        match answer {
+            0 => println!("gui: awake after {seconds} s of suspend"),
+            // The modem has a call or a message. There is time to look, until the next suspend.
+            MODEM_WAKES => {
+                println!("gui: awake after {seconds} s of suspend, because of the modem");
+                modem::shared().set_wish(self.modem_wish());
+                notify(MODEM);
+            }
+            1 => {}
+            _ => println!("gui: the firmware does not suspend: {answer}"),
+        }
+        self.settings.failed = 0;
+        self.write_settings();
+        if copy != Name::NONE {
+            store::delete(copy.as_str());
+        }
+        (self.lock.refused, self.lock.resumed) = (!matches!(answer, 0 | 1 | MODEM_WAKES), true);
+        if self.lock.trials > 0 {
+            call(CLOCK, [ALARM, 0, 0]);
+            self.lock.trials -= 1;
+            self.lock.woken += (answer == 0) as u32;
+            println!("gui: trial {} of {}, {} woke", self.lock.asked - self.lock.trials, self.lock.asked, self.lock.woken);
+        }
+        answer != 1
+    }
+
+    /// A copy of the text or drawing that is open, as a file of its own.
+    fn keep_unsaved(&self) -> Name {
+        let name;
+        if let (Some(form), Subject::Note | Subject::Item) = (&self.lock.form, self.subject) {
+            name = self.free_name("Unsaved note");
+            let text = Text::new(format_args!("{} {}", form.text(0), form.text(1)));
+            let text = if self.subject == Subject::Note { form.text(0) } else { text.as_str() };
+            store::buffer()[..text.len()].copy_from_slice(text.as_bytes());
+            store::save(name.as_str(), DOCUMENTS, text.len());
+        } else if self.drawn {
+            name = self.free_name("Unsaved drawing");
+            draw_on(APP);
+            paint::save_drawing(name.as_str());
+            draw_on(VISIBLE);
+        } else {
+            name = Name::NONE;
+        }
+        name
+    }
+
     /// Lock, or draw the lock screen again.
     pub fn show_lock(&mut self) {
         (self.pressed, self.pen, self.sliding, self.sure) = (None, None, false, false);
+        self.lifted = None;
         (self.lock.finger, self.lock.up, self.lock.shown, self.lock.digits) = (None, 0, 0, 0);
         if !self.is_locked() {
             if self.screen == Screen::Code {
@@ -147,6 +290,9 @@ impl Gui {
         // These may have changed since they were drawn.
         if matches!(self.screen, Screen::Wifi | Screen::Network | Screen::Usb) {
             self.draw_all();
+        }
+        if self.screen == Screen::Camera {
+            self.open_camera();
         }
     }
 
