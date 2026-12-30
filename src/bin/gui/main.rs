@@ -7,6 +7,7 @@
 mod keyboard;
 mod lock;
 mod map;
+mod remote;
 mod paint;
 mod text;
 mod view;
@@ -15,15 +16,16 @@ use core::mem::take;
 use keyboard::{Change, Field, Form, Key};
 use l5os::battery;
 use l5os::date::Date;
-use l5os::fs::{FORBIDDEN, NAME};
+use l5os::fs::{Part, FORBIDDEN, NAME};
+use l5os::parts::{Edit, LEAST};
 use l5os::gfx::{copy, draw_on, fill, Rect, SCREEN};
-use l5os::input::{ring, Kind, Touch};
+use l5os::input::{next as next_touch, Kind, Touch};
 use l5os::store::{File, Kind as Storage, Name};
 use l5os::theme::{self, THEMES};
 use l5os::scan::Network;
 use l5os::wifi::{Private, Target, MARK, NETWORKS};
 use l5os::wpa::{self, Security};
-use l5os::{log, pd, println, rt, store, wifi};
+use l5os::{control, log, pd, println, rt, store, wifi};
 use map::Map;
 use lock::{Lock, Step, DIGITS};
 use paint::{CANVAS, DRAWING};
@@ -78,7 +80,7 @@ fn app_for(file: &File) -> Screen {
     owner(file.name).unwrap_or(other)
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Screen {
     Home,
     Clock,
@@ -93,6 +95,8 @@ enum Screen {
     Disk,
     Filesystem,
     Partitions,
+    Part, // the one that was chosen
+    PartSize, // for it, or for a new one
     Calendar,
     Phone,
     Call,
@@ -137,7 +141,11 @@ enum Action {
     Call,
     Ink(usize),
     Clear,
-    Placeholder,
+    Part(usize),
+    Free(usize), // make a new one there
+    Resize,
+    Larger(i64), // by so many blocks
+    Change(Edit),
     Wifi,
     Search,
     Usb,
@@ -289,6 +297,9 @@ struct Gui {
     menu: bool, // over everything else: restart or switch off
     lock: Lock,
     map: Map,
+    part: Option<usize>, // None: a new one
+    space: Part, // where it may be
+    wanted: u32, // its blocks
 }
 
 /// The first line of a text as a file name, without what the disk does not allow.
@@ -503,8 +514,27 @@ impl Gui {
                 self.drawn = self.file != Name::NONE;
                 self.draw_buttons();
             }
-            Action::Placeholder => {
-                self.message = "Placeholder: nothing was changed";
+            Action::Part(i) => {
+                self.part = Some(i);
+                self.open(Screen::Part);
+            }
+            Action::Free(i) => {
+                let Some(free) = store::parts().and_then(|parts| parts.free().nth(i)) else { return };
+                (self.part, self.space, self.wanted) = (None, free, free.blocks);
+                self.open(Screen::PartSize);
+            }
+            Action::Resize => {
+                let Some((now, room)) = self.part.and_then(|i| store::parts().and_then(|parts| parts.all[i].zip(parts.room(i)))) else { return };
+                (self.space, self.wanted) = (room, now.blocks);
+                self.open(Screen::PartSize);
+            }
+            Action::Larger(blocks) => {
+                self.wanted = (self.wanted as i64 + blocks).clamp(LEAST as i64, self.space.blocks as i64) as u32;
+                self.draw_all();
+            }
+            Action::Change(what) if sure || matches!(what, Edit::New(_)) => self.change_parts(what),
+            Action::Change(_) => {
+                self.sure = true;
                 self.draw_all();
             }
             Action::Wifi => {
@@ -595,6 +625,17 @@ impl Gui {
         let [tiles, search] = self.map.servers;
         let field = |label, text: Text| Field::new(label, 3, 120, text.as_str()).exact();
         self.edit(Subject::Servers, Screen::Settings, [field("Server for the map", tiles), field("Server for the search", search)]);
+    }
+
+    /// The files may be others afterwards, with other settings.
+    fn change_parts(&mut self, what: Edit) {
+        self.save_settings();
+        self.draw_working();
+        let done = store::change_parts(what);
+        self.load_data();
+        self.open(Screen::Partitions);
+        self.message = if done { "Done" } else { "Not possible: no room, or damaged" };
+        self.draw_all();
     }
 
     /// The folder of the file being used.
@@ -915,6 +956,7 @@ impl Gui {
             rt::call(TOUCH, [0; 3]);
         }
         println!("gui: {}", if what == rt::OFF { "switching off" } else { "restarting" });
+        store::save_log();
         rt::call(POWER_MENU, [0, what, 0]);
         // Still here: that did not work.
         rt::call(TOUCH, [self.settings.brightness as usize, 0, 0]);
@@ -968,7 +1010,7 @@ impl Gui {
         const HELD: u64 = 600_000; // microseconds
         let end = rt::now_us() + HELD;
         while rt::now_us() < end {
-            if let Some(t) = ring().pop().filter(|t| t.kind == Kind::Up) {
+            if let Some(t) = next_touch().filter(|t| t.kind == Kind::Up) {
                 return self.touch(t);
             }
         }
@@ -1113,6 +1155,9 @@ fn init() -> Gui {
         menu: false,
         lock: Lock::NEW,
         map: Map::NEW,
+        part: None,
+        space: Part::default(),
+        wanted: 0,
     };
     gui.load_data();
     gui.show_lock();
@@ -1121,6 +1166,14 @@ fn init() -> Gui {
 }
 
 fn notified(gui: &mut Gui, ch: usize) {
+    if ch == USB {
+        if let Some((id, what)) = control::asked() {
+            gui.command(id, what);
+        }
+        if log::shared().take_save() {
+            store::save_log();
+        }
+    }
     if ch == WIFI {
         gui.sync();
     }
@@ -1132,7 +1185,7 @@ fn notified(gui: &mut Gui, ch: usize) {
         gui.open_menu();
     }
     if gui.lock.is_asleep() {
-        while ring().pop().is_some() {} // too late
+        while next_touch().is_some() {} // too late
         return;
     }
     if ch == CLOCK && !gui.menu {
@@ -1148,7 +1201,7 @@ fn notified(gui: &mut Gui, ch: usize) {
     } else if ch == MAPS {
         gui.map_news();
     }
-    while let Some(t) = ring().pop() {
+    while let Some(t) = next_touch() {
         gui.touch(t);
     }
     gui.follow();

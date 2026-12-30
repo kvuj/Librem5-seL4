@@ -145,6 +145,7 @@ fn init() -> State {
     gate_on(23);
     gate_on(15); // GPIO5, for `free_i2c1`
     I2C1.init();
+    println!("clock: supplies {}", if supplies().is_ok() { "of unused parts are off" } else { "stay as they are" });
     let mut state = State { port: !0, again: true, clock: Clock::default(), silent: false, lost: 0 };
     match start() {
         Ok((kept, dip)) => {
@@ -163,6 +164,20 @@ fn init() -> State {
     TIMER.write(0x0c, 1); // and interrupt
     TIMER.write(0x00, CONTROL | 1);
     state
+}
+
+/// The power chip, BD71837 (bd718x7-regulator.c in Linux). Nobody uses the graphics and video parts, and `display` has
+/// already powered them down: no supply for them saves 75 mA. The processor starts with 1000 mV, but 900 are enough (Linux
+/// gives it 850 at our speed), which saves 70 mA. A restart of the phone brings the chip's own values back.
+fn supplies() -> Result<(), I2cError> {
+    const POWER_CHIP: u8 = 0x4b;
+    const OFF: (u8, u8) = (2, 3); // bit 1: bit 0 decides if it is on, not the chip's own order
+    for (register, (value, mask)) in [(0x07, OFF), (0x08, OFF), (0x10, (20, 0x3f))] {
+        let mut now = [0];
+        I2C1.read(POWER_CHIP, register, &mut now)?;
+        I2C1.write(POWER_CHIP, register, &[now[0] & !mask | value])?;
+    }
+    Ok(())
 }
 
 fn notified(state: &mut State, ch: usize) {

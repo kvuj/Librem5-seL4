@@ -11,7 +11,8 @@ use core::ops::Range;
 use l5os::battery::{self, State as Power};
 use l5os::charger::Charge;
 use l5os::date::{Date, MONTHS, WEEKDAYS};
-use l5os::fs::NAME;
+use l5os::fs::{Part, NAME};
+use l5os::parts::{Edit, PARTS};
 use l5os::maps;
 use crate::map::map_state;
 use l5os::gfx::{fill, text, text_centered, text_width, Rect, HEIGHT, SCREEN, WIDTH};
@@ -324,11 +325,41 @@ impl Gui {
                 f(Rect::new(370, 1170, 310, 100), "Partitions", Action::Open(Screen::Partitions));
             }
             Screen::Partitions => {
-                for (i, label) in ["New", "Resize", "Format", "Delete"].iter().enumerate() {
-                    let (x, y) = (40 + i as i32 % 2 * 330, 880 + i as i32 / 2 * 150);
-                    f(Rect::new(x, y, 310, 130), label, Action::Placeholder);
+                if let Some(parts) = store::parts() {
+                    let mut row = 0;
+                    let mut line = |name: &str, part: Part, action| {
+                        let label = Text::new(format_args!("{name:<13}{:>7}", blocks(part.blocks).as_str()));
+                        f(Rect::new(40, 470 + row * 112, 640, 100), label.as_str(), action);
+                        row += 1;
+                    };
+                    parts.all.iter().enumerate().filter_map(|(i, part)| part.map(|part| (i, part))).for_each(|(i, part)| line(PART_NAMES[i], part, Action::Part(i)));
+                    if parts.all.contains(&None) {
+                        parts.free().enumerate().for_each(|(i, free)| line("Free", free, Action::Free(i)));
+                    }
                 }
                 return f(BOTTOM, "Back", Action::Open(Screen::Disk));
+            }
+            Screen::Part => {
+                let Some(i) = self.part else { return };
+                let spare = [("Use these files", Edit::Use(i)), ("Copy my files here", Edit::Copy(i)), ("Delete", Edit::Delete(i))];
+                let mut row = |n: i32, label, action| f(Rect::new(40, 420 + n * 140, 640, 120), label, action);
+                row(0, "Change the size", Action::Resize);
+                row(1, "Erase all its files", Action::Change(Edit::Erase(i)));
+                for (n, (label, what)) in spare.into_iter().enumerate().filter(|_| i > 0) {
+                    row(2 + n as i32, label, Action::Change(what));
+                }
+                return f(BOTTOM, "Back", Action::Open(Screen::Partitions));
+            }
+            Screen::PartSize => {
+                let step = if self.space.blocks > 4096 * 2048 { 1024 * 2048 } else { 32 * 2048 };
+                let new = Part { blocks: self.wanted, ..self.space };
+                let what = self.part.map_or(Edit::New(new), |i| Edit::Resize(i, self.wanted));
+                f(Rect::new(40, 480, 310, 130), "-", Action::Larger(-step));
+                f(Rect::new(370, 480, 310, 130), "+", Action::Larger(step));
+                f(Rect::new(40, 630, 310, 130), "Smallest", Action::Larger(-(self.space.blocks as i64)));
+                f(Rect::new(370, 630, 310, 130), "Largest", Action::Larger(self.space.blocks as i64));
+                f(Rect::new(40, 800, 640, 130), if self.part.is_some() { "Change the size" } else { "Make it" }, Action::Change(what));
+                return f(BOTTOM, "Back", Action::Open(if self.part.is_some() { Screen::Part } else { Screen::Partitions }));
             }
             Screen::Filesystem => return f(BOTTOM, "Back", Action::Open(Screen::Disk)),
             Screen::Wifi => {
@@ -477,6 +508,9 @@ impl Gui {
                 text_centered(r, scale, theme().fg, label);
             }
         }
+        if let Action::Part(i) = action {
+            fill(Rect::new(r.x, r.y, 12, r.h), part_color(i));
+        }
         if let Action::Day(day) = action {
             let date = crate::day_prefix(Date { day, ..self.month });
             if self.lists[EVENTS].items().iter().any(|e| e.as_str().starts_with(date.as_str())) {
@@ -516,6 +550,8 @@ impl Gui {
             Screen::File | Screen::Draw => name.as_str(),
             Screen::Filesystem => "Filesystem",
             Screen::Partitions => "Partitions",
+            Screen::Part => self.part.map_or("", |i| PART_NAMES[i]),
+            Screen::PartSize => if self.part.is_some() { "Size" } else { "New" },
             Screen::MoveTo => "Move to",
             Screen::Wifi => "Wi-Fi",
             Screen::Network => "Network",
@@ -627,6 +663,8 @@ impl Gui {
             Screen::Disk => self.draw_disk(),
             Screen::Filesystem => self.draw_filesystem(),
             Screen::Partitions => draw_partitions(),
+            Screen::Part => self.draw_part(),
+            Screen::PartSize => self.draw_part_size(),
             Screen::Contact => {
                 if let Some(contact) = self.item.and_then(|i| self.lists[CONTACTS].items().get(i)) {
                     text(40, 200, 6, theme().fg, fit(contact.line(0), 18));
@@ -1038,29 +1076,62 @@ impl Gui {
     }
 }
 
-/// The editor is only a placeholder: the real partitions, with buttons that do nothing.
-/// The storage program has no request that could change them.
+/// The names of the parts.
+const PART_NAMES: [&str; PARTS] = ["Files", "Spare 1", "Spare 2"];
+
+fn blocks(n: u32) -> Text {
+    size(n as u64 * 512)
+}
+
+/// The whole chip as a bar, and what is on the buttons below it.
 fn draw_partitions() {
-    text(40, 150, 4, theme().warning, "Placeholder: the buttons do");
-    text(40, 195, 4, theme().warning, "not change anything yet");
-    let Some(place) = store::place().filter(|place| place.chip > 0) else {
-        return text(40, 290, 5, theme().dim, "No partitions here");
+    let Some(parts) = store::parts() else {
+        return text(40, 200, 5, theme().dim, "No partitions here");
     };
-    let rest = place.chip.saturating_sub(place.before + place.size);
-    let mut x = 40;
-    for (i, (name, bytes, color)) in
-        [("For system", place.before, theme().warning), ("For files", place.size, theme().accent), ("Not used", rest, theme().panel)].iter().enumerate()
-    {
-        let width = (bytes * 640 / place.chip) as i32;
-        let width = if *bytes > 0 { width.max(8) } else { 0 }.min(680 - x);
-        fill(Rect::new(x, 290, width, 90), *color);
-        x += width;
-        let y = 430 + i as i32 * 90;
-        fill(Rect::new(40, y, 40, 40), *color);
-        text(100, y, 5, theme().fg, Text::new(format_args!("{name:<12}{:>7}", size(*bytes).as_str())).as_str());
+    text(40, 160, 5, theme().fg, Text::new(format_args!("Chip          {:>7}", blocks(parts.chip).as_str())).as_str());
+    text(40, 215, 5, theme().dim, Text::new(format_args!("System        {:>7}", blocks(parts.system).as_str())).as_str());
+    let at = |block: u32| 40 + (block as u64 * 640 / parts.chip.max(1) as u64) as i32;
+    fill(Rect::new(40, 290, 640, 90), theme().panel);
+    fill(Rect::new(40, 290, (at(parts.system) - 40).max(6), 90), theme().dim);
+    for (i, part) in parts.all.iter().enumerate().filter_map(|(i, part)| part.map(|part| (i, part))) {
+        let x = at(part.first).max(48);
+        fill(Rect::new(x, 290, (at(part.end()) - x).max(8), 90), part_color(i));
     }
-    text(40, 700, 5, theme().dim, Text::new(format_args!("Whole chip    {:>7}", size(place.chip).as_str())).as_str());
-    text(40, 765, 3, theme().dim, "Full sizes. The system's part also");
-    text(40, 800, 3, theme().dim, "has room for updates. The Disk app");
-    text(40, 835, 3, theme().dim, "shows how much the files fill.");
+    text(40, 405, 3, theme().dim, "Tap one to change it.");
+}
+
+fn part_color(i: usize) -> u32 {
+    [theme().accent, theme().second, theme().warning][i]
+}
+
+impl Gui {
+    fn draw_part(&self) {
+        let Some((i, part)) = self.part.and_then(|i| store::parts().and_then(|parts| parts.all[i]).map(|part| (i, part))) else { return };
+        text(40, 170, 7, theme().fg, blocks(part.blocks).as_str());
+        let about = if i == 0 { ["All that you save is here:", "notes, drawings, settings."] } else { ["Not in use. It can keep a", "copy of your files."] };
+        about.iter().enumerate().for_each(|(n, line)| text(40, 255 + n as i32 * 45, 4, theme().dim, line));
+        if self.sure {
+            let warning = "Tap again: this can not be undone";
+            text(40, 365, 4, theme().warning, warning);
+        }
+    }
+
+    fn draw_part_size(&self) {
+        text(40, 170, 9, theme().fg, blocks(self.wanted).as_str());
+        let most = Text::new(format_args!("There is room for {}", blocks(self.space.blocks).as_str()));
+        text(40, 275, 4, theme().dim, most.as_str());
+        if self.part.is_some() {
+            text(40, 325, 4, theme().dim, "All its files stay.");
+        }
+        if self.sure {
+            text(40, 400, 4, theme().warning, "Tap again to begin");
+        }
+    }
+
+    /// Storage answers when it is done, so nothing can be drawn meanwhile.
+    pub fn draw_working(&self) {
+        fill(SCREEN, theme().bg);
+        text_centered(Rect::new(0, 500, WIDTH, 100), 7, theme().fg, "Working");
+        text_centered(Rect::new(0, 640, WIDTH, 50), 4, theme().dim, "This can take some minutes");
+    }
 }

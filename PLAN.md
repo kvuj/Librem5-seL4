@@ -24,7 +24,7 @@
 | `gui` PD | software drawing into a shared framebuffer | Has no hardware access |
 | Apps | all inside `gui`: `main.rs` what they do, `view.rs` how they look | One program is simplest |
 | `storage` PD | eMMC and the filesystem; answers the GUI, one request at a time | The GUI never sees the disk |
-| `usb` PD | USB debugging: a serial port that sends all texts, and takes updates | Off until the user turns it on |
+| `usb` PD | USB debugging: a serial port that sends all texts, passes on commands, and takes updates | Off until the user turns it on |
 | `power` PD | charger limits, battery values | Safe charging does not depend on the GUI |
 | `maps` PD | gets map tiles from the internet and draws them | What comes from the internet ends here: no files, screen or hardware |
 | `button` PD | power button, restart, switch off | Only this one touches its registers |
@@ -97,7 +97,7 @@
 - [x] 21. USB debugging: the texts work on the phone, see USB debugging
 - [x] 22. List Wi-Fi networks in Settings (Wi-Fi stage 3): works on the phone
 - [x] 23. Draw keeps many drawings; Counter removed
-- [x] 24. Disk app: about the filesystem, and a partition editor that is **only a placeholder**
+- [x] 24. Disk app: about the filesystem, and a partition editor (since 2026-12-27 a real one, see Storage). A new size worked on the phone (2026-12-29, 4.2 s)
 - [ ] 25. Less heat, see Heat
 - [x] 26. Safe charging, see Charging: the limits are active on the phone (2026-12-24), 0.94 A into the battery at 38 C
 - [ ] 27. Brightness slider in Settings: tested in emulation, not confirmed on the phone
@@ -117,8 +117,10 @@
 - [ ] 41. Networks with WPA2 and WPA3 are joined with WPA3 (owner, 2026-12-24), see Wi-Fi. Not yet on the phone
 - [ ] 42. Maps app: draft, see Maps. Tested in QEMU, also with OpenStreetMap's real tiles. Not yet on the phone
 - [ ] 43. The time stays without Wi-Fi and after sleep (owner lost it, 2026-12-24), see Clock. Not yet on the phone
+- [x] 44. Control over USB (`tools/phone.py`) and stronger logging (owner, 2026-12-27), see USB debugging: works on the phone (2026-12-29)
+- [ ] 45. **Battery in sleep: a couple of percent per hour, too much for a day in a pocket** (owner, 2026-12-27). Next, together with the owner
 
-Later: volume buttons, sleep by itself, deeper sleep, release kernel, real partition editor, use of the free 28.7 GB.
+Later: volume buttons, sleep by itself, deeper sleep, release kernel.
 
 ## Heat
 The phone was very hot at idle (owner, 2026-12-24, with the system before the clock driver, Wi-Fi on, on the cable).
@@ -139,10 +141,85 @@ The phone was very hot at idle (owner, 2026-12-24, with the system before the cl
   slows it down in sleep through the firmware (`src/memory.rs`), as Linux does at idle. The USB hub and the GPS are switched off for good.
   Risk: if that firmware call hangs, the phone does not wake. Then hold the power button for ten seconds.
 - **To measure:** Settings > Battery says "Asleep .. mA" after a sleep without a cable, and the USB text "power: the last sleep used .. mA".
+- **Measured on the phone (2026-12-29, on the cable, Wi-Fi connected, USB debugging on, memory at 400 in sleep): awake 990 mA (3.6 W), asleep 634 mA
+  (2.35 W).** That empties 4500 mAh in 7 hours. The processor is busy for 0.07 % of the sleep, so it is not our programs.
+- **What helped, measured one after the other on the phone (2026-12-29, asleep, on the cable, values vary by 10 to 20 mA):**
+  | Step | mA after it |
+  |---|---|
+  | before | 631 |
+  | memory at its lowest speed instead of 400 | 629: not worth it |
+  | processor at 0.9 V instead of 1.0 (Linux: 0.85 at our 1000 MHz) | 558 |
+  | graphics part: powered down, then its supply (BUCK3) off | 556, 504 |
+  | video part: powered down, then its supply (BUCK4) off | 493, 482 |
+  | processor at 400 MHz (fresh start value 504) | 484; at 100 MHz 488 |
+  | internal bus at 133 MHz | 481: not worth it |
+  | clocks of the display (gates 63 and 93) off | 439 |
+  Now fixed parts of the system: `switch_off_unused`, `processor` and `sleep` in `display.rs`, `supplies` in `clock.rs`.
+  439 mA are 10 hours with 4500 mAh: better, but **not enough**.
+- The fixed version runs on the phone (2026-12-29): awake 842 mA (before 1060), asleep **440 mA with the Wi-Fi and the cellular switch off**. With Wi-Fi
+  connected it was 439 in the trial: so neither Wi-Fi nor the modem is the main cost.
+- Tried after that, in sleep: video PLL off 433, processor PLL off too 431, audio and camera supply off too 427. Little; not built in.
+- **Without the cable** (2026-12-29, Wi-Fi and cellular switch off): asleep with USB debugging on 394 mA (929 s), off and restarted 374 mA (758 s).
+  At the same battery temperature (30 C) both use about 376: USB is not the reason either. 62 and 59 mAh in ten minutes: **about 8 % per hour**, 12 hours
+  from full to empty. What is left is the processor chip and the memory being on at all, so a day needs the real suspend below.
+- Turning USB debugging off now also powers the USB part down (`power_off` in `src/bin/usb.rs`), without a restart. **Not yet on the phone.**
+- Red blinking light while asleep (owner, 2026-12-29): not ours. Probably the charger chip's own light, which blinks when charging stops because of
+  a fault. The battery had 42 to 45 C and that chip stops when it is too hot. Not proved: no log of that time. Now "power: charger fault" says it.
+- Slow wake (owner, 2026-12-29): with the old version 1 of 15 wakes took 2.99 s, the others 0.31 s, and the owner's first one too. A command to the panel got
+  stuck ("FAILED at step 9"), and the driver blinked for 2.5 s before its second try. Now it tries again at once, up to five times. **On the phone:**
+  56 wakes (14 and 42), of which 2 needed the second try: 0.43 s each, all others 0.31 s. One more got stuck while going to sleep.
+  All three stuck commands (4c, 4c, 10) were the second of a quick pair, with the link still busy (status 1). So `command` now waits until the link is
+  idle and 0.2 ms more. That is the likely cause, not proved: **not yet on the phone**. To check: many wakes, and no "is stuck" in the log.
+- That is not enough for a day: see "Real suspend" below.
+- Reading a clock address that does not exist (0x30388280) stopped the whole phone; `phone.py` now refuses those.
 - The modem has no driver; only the cellular switch on the side turns it off. Compare a sleep with the switch on and off.
 - Later: slow memory while awake too. USB debugging itself also keeps the USB part on.
 - Measured on the cable (2026-12-24): battery 43 to 45 C, about 700 mA into it. Without the cable not yet: read the
   lines "power:" after some minutes unplugged, awake and asleep, before changing more.
+
+## Real suspend (a plan from 2026-12-29, no code yet, not approved yet)
+Goal: processor off and the memory keeping itself while the phone is in the pocket. Now: about 8 % per hour (375 mA).
+Expected: 3 to 4 % per hour, a day to a day and a half. The best report found for PureOS on this phone is 3.2 % per hour with all switches
+off (owner's forum, June 2025); a Purism developer says 24 h with the modem on. Not measured by us. So: a day, not several.
+
+**What is there (read in the sources, not tried):**
+- The phone's firmware is Purism's TF-A 2.0, `1fd3ff86` (text in `backup/boot0.img`; source.puri.sm, `plat/imx/imx8mq/imx8mq_psci.c`). It has
+  SYSTEM_SUSPEND (0xC400000E: address to continue at, one value). It puts the memory in self refresh, stops the clocks and switches the processor off.
+  The memory's settings are in the chip's own RAM (`dram_timing_saved`), so our system has not overwritten them.
+- After it the processor starts empty, in EL2 without MMU, at the address given (0x40000000 or higher). The devices' registers should stay: Linux restores only
+  the processor's part of the interrupt controller.
+- It wakes only by interrupts told to the firmware before: call 0xC2000000 with 2, number, 1. The power button is number 4 (seL4 says 36).
+- seL4 14 has nothing for this. Our kernel comes built in the Microkit SDK, so it has to be built by us. Programs in user mode cannot
+  do it: they cannot save the kernel's registers, and cannot reach the power controller (GPC).
+- Everything else of the kernel and the programs is in memory and stays.
+
+**Steps, each with a stop:**
+1. *Measure first, with the kernel as it is.* A trial command: sleep as now, tell the firmware to wake by the button, call SYSTEM_SUSPEND with the
+   address of a few instructions that only restart the phone. Battery charge before and after comes from the gauge, which counts by itself. 30 minutes without
+   the cable. Shows whether the firmware's suspend works, whether the button wakes it, and what it uses. No downloads. **Stop if it is not below 5 % per hour.**
+2. *Build the unchanged kernel ourselves* and see that the phone behaves the same. Needs downloads (ask first): sources of seL4 and Microkit 2.4.0,
+   Arm's compiler, cmake, ninja, Python 3.12 with seL4's packages. No Rust crates.
+3. *A test firmware for QEMU*, about 100 lines: answers SYSTEM_SUSPEND by wiping the registers, waiting for the button and starting at the address.
+   QEMU itself does not have that call. Then `tests/imx.py` can check step 4 without the phone.
+4. *The kernel patch*, about 200 lines, in the SMC call (`src/arch/arm/object/smc.c`), only for SYSTEM_SUSPEND:
+   save the callee-saved registers, stack, EL2 (SCTLR, TCR, MAIR, TTBR0, VBAR, HCR, VTCR, VTTBR, TPIDR, CNTHCTL, CPTR, MDCR, timer), the running
+   program's EL1 and FPU registers, and the interrupt controller's ICC registers. TCR_EL2 and MAIR_EL2 are set by Microkit's loader, not by seL4: easy to miss.
+   On waking: a small table that maps the code 1:1 to switch the MMU on, restore, return from the call as if nothing had happened.
+5. *The programs.* Suspend only without the cable, 30 s after the screen went off (so a quick look stays as fast as now) and with no Wi-Fi
+   or storage work running. Before: memory back at full speed, Wi-Fi off. After: time from the clock chip, because the processor's
+   counter stops; Wi-Fi joins again. On the cable it stays the sleep of now, because `power.rs` watches the charging.
+6. *Measure* 8 hours without the cable, and 100 suspends one after the other.
+
+**Risks:**
+- The saving is smaller than hoped, because the rest of the board stays on. Step 1 tells before the large work.
+- It does not wake: hold the power button for ten seconds. What was not saved is lost, so notes are written before suspending.
+- Errors of the kernel patch are silent and rare ones are hard to find. After three failed wakes in a row the phone should stop using it by itself.
+- It is then no longer exactly the seL4 that others test. The patch must stay small, and only a program with the right to call the firmware reaches it.
+- Whoever builds this project needs our kernel: put the patch and the built kernel in the repository (GPL-2.0, as ours).
+- While suspended there is no Wi-Fi. Nothing uses it then today. Calls, one day, need the modem's interrupt as a second one that wakes.
+
+**Other way, if step 4 fails:** keep step 1 as it is and start the system anew at each wake. No kernel change, but about 2 s per wake and open apps are lost.
+**Not possible:** only stopping the clocks without switching the processor off, because only the firmware reaches the power controller and it has no such call.
 
 ## Charging
 - Seen on the phone (2026-12-24): Purism's first stage switches the charger off, and 40 s later the chip went back to its own
@@ -297,17 +374,25 @@ A draft. Vector tiles (Shortbread, up to zoom 14) from OpenStreetMap, drawn by t
 ## USB debugging
 Goal (owner, 2026-12-24): the owner no longer has to describe or type what the phone shows.
 - [x] a. The `usb` program makes the phone a USB serial port (`src/usb.rs`). Works on the phone with macOS.
-- [x] b. `println!` also writes to 32 KB of shared memory (`src/log.rs`), which `usb` sends. Output only.
+- [x] b. `println!` also writes to shared memory (`src/log.rs`, 256 KB since 2026-12-27, each line with its time), which `usb` sends.
   What the kernel prints (a crashed program) goes only to the UART; a Rust panic message does get there.
-- [x] c. A switch in Settings, off by default. Commands to the phone (picture of the screen, touches):
-  decide when a and b work.
+- [x] c. A switch in Settings, off by default. For commands see f.
 - [x] d. Update over the cable (owner, 2026-12-24): `./update.sh`, `tools/update.py`, `src/update.rs`. A magic text, size and CRC-32, then
   the system, which `usb` puts into 16 MB of memory shared only with `storage`. `replace` in `src/emmc.rs` writes it to one of two places
   (33 and 49 MB from the start, 16 MB each; the original at 4 MB stays), reads it back, and then changes the first block, which says what
-  the boot loader starts. Answers are lines from `storage`. **Not yet used on the phone.** The FAT partition then still has the
+  the boot loader starts. Answers are lines from `storage`. Works on the phone. The FAT partition then still has the
   original, which only matters for U-Boot. Going back by itself after a bad start would need a change of the boot loader.
 - [ ] e. Start a new system over USB into memory, without SD card and without writing anything: `uuu` starts
   Purism's U-Boot from `backup/boot0.img`, then sends `loader.img`. Needs that copy. Not tried.
+- [ ] f. Control (owner, 2026-12-27): `src/control.rs` on the phone, `tools/phone.py` on the computer. A line `ID verb ..` comes in;
+  the answer is frames (`1, length, ID, kind, bytes`) between the log's text. `usb` itself does touches, picture, log and
+  work; `ask PROGRAM ..` goes over shared memory to that program and wakes it. Each program answers `peek` and `poke` for
+  its own registers and `i2c` for reading. On purpose not possible: reading files, a way around the passcode, writing to an I2C chip
+  (charger!), and names of the user's things in `state`.
+- [ ] g. Log on the storage: "System log" and "System log before" in Config. The GUI asks `storage` to write it before sleep, restart and
+  shutdown, after 32 KB of news and every ten minutes. A crash of the whole system loses what came after that.
+- [ ] h. For the battery: `rt.rs` counts the exact processor time and wakes of each program (`phone.py work`); after a sleep `power` prints
+  "slept .. s, battery a to b %, .. mAh, processor busy ..", and every ten minutes "asleep for ..".
 - Hardware: USB-C is on the DWC3 controller at 0x38100000, PHY 0x381f0040, power domain `pgc_otg1`, role
   chip TPS6598x on I2C @ 0x3f. USB 2 is enough. The second controller (0x38200000) has the hub with the SD reader.
 - Interrupt SPI 40, power domain 2 in the firmware call. USB 2 only, one transfer at a time, polled commands.
@@ -322,7 +407,7 @@ Goal (owner, 2026-12-24): the owner no longer has to describe or type what the p
   | 0 | 4 MB | first block: partition table, and which system to start; Purism's first stage and our boot loader are in the chip's own boot area |
   | 4 MB | 61 MB | for the system: the one from `flash.sh` (about 3 MB) at 4 MB, places for updates at 33 and 49 MB |
   | 65 MB | 1 GB | files |
-  | 1089 MB | 28.7 GB | not used |
+  | 1089 MB | 28.7 GB | free, for Disk > Partitions |
 - Format: **exFAT** (owner wanted more and longer names, 2026-12-24; before: BFS from UnixWare with 254 files and 14 letters).
   Chosen because files can be contiguous without a table, names can be long, and macOS can check and read what we write
   (`tests/exfat.sh`). ext2 would need more code, Minix v3 has names of 60 letters.
@@ -340,9 +425,14 @@ Goal (owner, 2026-12-24): the owner no longer has to describe or type what the p
 - Files named Contacts, Calendar and Settings belong to those apps, in any folder. They cannot be renamed, and
   nothing else can get these names. Of the others, a file of exactly 363600 bytes is a drawing (the canvas, two
   pixels per byte) and the rest are notes. Draw lists the drawings in Pictures, Notes the notes in Documents.
-- The partition editor shows the real sizes, but its buttons do nothing, and the storage program has no request
-  that could change partitions. A real one must never touch the system or a disk that is not ours.
-- In QEMU the storage program never formats. `tools/mkexfat.rs` makes an empty volume, or one with many notes.
+- Partition editor (`src/parts.rs`): the files' part and up to two spare ones (type 0x07), at least 64 MB each. Change the size (files stay), erase,
+  make, delete, copy my files there, use the files there. The system's part can not be changed. Everything that loses
+  files asks twice. Each change is valid with one block, the partition table.
+  A new size copies all files (`copy_to` in `src/fs.rs`, compared after writing) to free space at the end and then to the right place, so the power may
+  go at any time. If there is no room for that, it refuses. Contents of small files at the old place are overwritten (Wi-Fi password).
+- `flash.sh` writes the first table again: spare parts are forgotten, and files are looked for at 65 MB only. If they are there and
+  larger than 1 GB, `repair` gives them their size back. `update.sh` keeps all.
+- In QEMU the disk may be the files alone, which is never formatted, or a whole chip from `tools/sdimage.py`. `tools/mkexfat.rs` makes an empty volume, or one with many notes.
 - On the phone (`src/bin/storage.rs`): a disk is ours only if its first block has our marks, which only our image
   writes. Then files are in its second partition (type 0x7f, 1 GB from 65 MB on, not part of the image, so a
   new image keeps it). It is formatted if it has no exFAT. **So the first start
@@ -367,7 +457,9 @@ Goal (owner, 2026-12-24): the owner no longer has to describe or type what the p
 4. Heat: "Asleep .. mA" in Settings > Battery after some minutes of sleep without a cable, cellular switch on and off.
    Clock: is the time still there after sleep with Wi-Fi off? Maps: "maps: drawn in", and how it feels.
 5. Does charging start each time the cable is plugged in? "clock: USB-C roles" in the USB text says what was changed. Again not noticed: "Details", see Charging.
-6. Ask the owner: shall files use the free 28.7 GB? The format can do it (tested with 29 GB), but the partition must grow.
+6. **First: battery in sleep** (45 above). Install the new version, then `tools/phone.py`: `work`, `measure`, `sleep 120` with Wi-Fi on and
+   off, the cellular switch on and off, and a sleep without the cable, whose numbers are then in `log` ("power: slept"). USB debugging itself keeps
+   the USB part on, so compare with it off as well (Settings > Battery).
 
 No answer from the Wi-Fi card means: look at the switch on the side first (it must be off for flash mode).
 The phone starts from its own storage with our loader, not from SD cards.
@@ -378,6 +470,8 @@ The phone starts from its own storage with our loader, not from SD cards.
 | Filesystem: power loss at every write, damaged disks, 65551 files, 1 and 29 GB | On the computer (`tests/fs.rs`), checked by a second reader written from the specification, and by macOS (`tests/exfat.sh`). **The phone made one and reads it** (2026-12-24); many files and power loss only on the computer |
 | Names of 64 letters, 65500 files in the apps | Tested in QEMU (`tests/gui.py`). **Not on the phone** |
 | Update over USB | Receiver and chip simulated (`tests/update.rs`, `tests/emmc.rs`), the script with pretend phones (`tests/update.py`), a whole update with restart on an emulated i.MX8M Mini (`tests/imx.py`). **Works on the phone** (2026-12-24) |
+| Control over USB, log on the storage | The real program `tools/phone.py` against QEMU (`tests/gui.py "usb debugging"`), lines and updates mixed (`tests/update.rs`). **On the phone** (2026-12-29): state, log, work, measure, sleep, peek, i2c. Not tried there: poke, try |
+| Partition editor | Simulated chip without power near every change of the table and at samples between (`tests/parts.rs`), a chip of 29820 MB in QEMU (`tests/gui.py partitions`). **A new size worked on the phone** (2026-12-29), the rest not tried there |
 | Files across a power cut, no disk, foreign disk | Tested in QEMU (`tests/gui.py`) |
 | Wi-Fi: card protocol, waking the chip, loading firmware | Tested with a simulated card and chip (`tests/sdio.rs`, `tests/brcm.rs`), built from what Linux's driver says. **Works on the phone** with the real firmware (2026-12-24) |
 | Wi-Fi: messages, search, list of networks | Simulated firmware that accepts only what Linux would send (`tests/brcm.rs`); the screen in QEMU. **Works on the phone** (2026-12-24) |
@@ -518,3 +612,5 @@ The phone starts from its own storage with our loader, not from SD cards.
   Limits: one DNS server, not encrypted, for all networks.
 - Open: on 2026-12-24 `tests/imx.py` failed once in 11 runs: after an update the emulated phone did not come back within 60 seconds. Ten more runs, also
   under the same load, were good. Cause not known; if it happens again the test prints the log.
+- 2026-12-27: Control over USB, 256 KB log with times, log on the storage, processor time per program, and a real partition editor. The storage program's
+  stack was too small for the editor (it crashed at the start in QEMU): now 1 MB.

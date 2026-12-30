@@ -1,17 +1,17 @@
-//! The user's files on the phone. On a disk that our own image made they are in
-//! its second partition, and nothing outside of it is ever written, except for a new
-//! system that comes over USB debugging. Otherwise
+//! The user's files on the phone. On a disk that our own image made they are in a partition of their own (parts.rs),
+//! and nothing before it is ever written, except for a new system that comes over USB debugging, and the table when
+//! the user changes the partitions. Otherwise
 //! (the phone still has another system) they are in memory until power off.
 #![no_std]
 #![no_main]
 
 use l5os::emmc::{free_place, layout, replace, Emmc, BLOCK};
-use l5os::fs::{format, Disk, Error, Fs, FILES};
+use l5os::fs::{format, Disk, Error, Part};
 use l5os::sdio;
 use l5os::store::{Kind, Server};
 use l5os::usdhc::Usdhc;
 use l5os::update::{self, State};
-use l5os::{log, pd, println};
+use l5os::{control, log, pd, println};
 use core::sync::atomic::Ordering::Relaxed;
 
 const MEMORY: usize = 0xa000_0000;
@@ -20,18 +20,12 @@ const FEW: usize = 1000; // files in memory
 
 enum Files {
     Memory,
-    Chip { emmc: Emmc<Usdhc>, first: u32, blocks: u32 },
+    Chip(Emmc<Usdhc>),
 }
 
 fn memory(block: u32, len: usize) -> Result<&'static mut [u8], Error> {
     let memory = unsafe { core::slice::from_raw_parts_mut(MEMORY as *mut u8, SIZE) };
     memory.get_mut(block as usize * BLOCK..).and_then(|m| m.get_mut(..len)).ok_or(Error::Io)
-}
-
-/// The place on the chip, if it is inside our partition.
-fn place(first: u32, blocks: u32, block: u32, len: usize) -> Result<u32, Error> {
-    let end = block as u64 + len.div_ceil(BLOCK) as u64;
-    if end <= blocks as u64 { Ok(first + block) } else { Err(Error::Io) }
 }
 
 fn failed(error: sdio::Error) -> Error {
@@ -43,17 +37,13 @@ impl Disk for Files {
     fn read(&mut self, block: u32, buf: &mut [u8]) -> Result<(), Error> {
         match self {
             Files::Memory => Ok(buf.copy_from_slice(memory(block, buf.len())?)),
-            Files::Chip { emmc, first, blocks } => {
-                emmc.read(place(*first, *blocks, block, buf.len())?, buf).map_err(failed)
-            }
+            Files::Chip(emmc) => emmc.read(block, buf).map_err(failed),
         }
     }
     fn write(&mut self, block: u32, data: &[u8]) -> Result<(), Error> {
         match self {
             Files::Memory => Ok(memory(block, data.len())?.copy_from_slice(data)),
-            Files::Chip { emmc, first, blocks } => {
-                emmc.write(place(*first, *blocks, block, data.len())?, data).map_err(failed)
-            }
+            Files::Chip(emmc) => emmc.write(block, data).map_err(failed),
         }
     }
     fn flush(&mut self) -> Result<(), Error> {
@@ -61,8 +51,8 @@ impl Disk for Files {
     }
 }
 
-/// Our partition on the chip, if there is one.
-fn chip() -> Result<Option<Files>, sdio::Error> {
+/// The chip, if it is ours.
+fn chip() -> Result<Option<Emmc<Usdhc>>, sdio::Error> {
     let mut emmc = Emmc::start(Usdhc::main_storage()?)?;
     let mut first = [0; BLOCK];
     emmc.read(0, &mut first)?;
@@ -71,7 +61,7 @@ fn chip() -> Result<Option<Files>, sdio::Error> {
         Some(l) => println!("storage: chip with {} MB, ours, system {:08x}", emmc.blocks >> 11, l.system.2),
         None => println!("storage: chip with {} MB, not ours", emmc.blocks >> 11),
     }
-    Ok(found.map(|l| Files::Chip { emmc, first: l.files.0, blocks: l.files.1 }))
+    Ok(found.map(|_| emmc))
 }
 
 fn init() -> Server<Files> {
@@ -79,17 +69,17 @@ fn init() -> Server<Files> {
         failed(error);
         None
     });
-    let Some(mut disk) = found else {
-        let formatted = format(&mut Files::Memory, (SIZE / BLOCK) as u32, FEW);
-        return Server::start(formatted.map(|_| Files::Memory), Kind::Memory, (0, 0));
-    };
-    // Only a partition without this kind of filesystem is made new, also one with the kind
-    // that the first versions had. A damaged one is left alone, and so are files from before
-    // an update.
-    let Files::Chip { blocks, first, ref emmc } = disk else { unreachable!() };
-    let chip = (emmc.blocks, first);
-    let ready = Fs::exists(&mut disk).and_then(|exists| if exists { Ok(()) } else { format(&mut disk, blocks, FILES) });
-    Server::start(ready.map(|_| disk), Kind::Disk, chip)
+    match found {
+        Some(emmc) => {
+            let blocks = emmc.blocks;
+            Server::open(Files::Chip(emmc), blocks)
+        }
+        None => {
+            let all = Part { first: 0, blocks: (SIZE / BLOCK) as u32 };
+            let formatted = format(&mut Files::Memory, all.blocks, FEW);
+            Server::start(formatted.map(|_| (Files::Memory, all)), Kind::Memory, 0)
+        }
+    }
 }
 
 /// A new system over USB debugging. It starts the chip once more, because the files may be damaged or
@@ -108,7 +98,10 @@ fn update(size: u32, sum: u32, arrived: bool) -> Result<(), &'static str> {
     if fits { Ok(()) } else { Err("it is too large") }
 }
 
-fn notified(_: &mut Server<Files>, _: usize) {
+fn notified(server: &mut Server<Files>, _: usize) {
+    if let Some((id, what)) = control::asked() {
+        server.asked(id, what);
+    }
     let new = update::shared();
     let (state, size, sum) = (new.state(), new.size.load(Relaxed), new.sum.load(Relaxed));
     let next = match state {

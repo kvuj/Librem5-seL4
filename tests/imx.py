@@ -218,7 +218,7 @@ def run(rev):
             for level in 1, 0: t.sendall(f"set_irq_in /machine/soc/gic unnamed-gpio-in 4 {level}\n".encode()); assert t.recv(9) == b"OK\n"; time.sleep(0.05)
             time.sleep(1.5)
             new = open(tmp + "/i2c").read()[count:]
-            return [int(v, 16) for v in re.findall(r"i2c_send.*addr:0x36\) data:0x(\w\w)", new) if int(v, 16) not in (6, 8, 9, 10)]
+            return [int(v, 16) for v in re.findall(r"i2c_send.*addr:0x36\) data:0x(\w\w)", new) if int(v, 16) not in (5, 6, 8, 9, 10)]
         state = [0x10, 0x19, 0x1f]  # read for the log
         def lights():
             found = []
@@ -245,18 +245,18 @@ def run(rev):
         if ours:
             # What the phone itself uses is only measured for USB debugging.
             quiet = "itself uses" not in log()
-            poke("writel", 0x91080008, 1); end = time.time() + 75
+            poke("writel", 0x91600008, 1); end = time.time() + 75
             while "itself uses" not in log() and time.time() < end: time.sleep(0.2)
-            poke("writel", 0x91080008, 0); time.sleep(1.5)
-            check("power: the phone's own use, only when it is wanted", (quiet, re.findall(r"itself uses (.*)", log())), (True, [f"{-flows} mA, {-flows * volts // 1000} mW"]))
-        length, done, wanted = struct.unpack("<3I", memory(0x91080000, 12))
-        kept = memory(0x91080014, length).decode()
+            poke("writel", 0x91600008, 0); time.sleep(1.5)
+            check("power: the phone's own use, only when it is wanted", (quiet, re.findall(r"itself uses (.*)", log())), (True, [f"{-flows} mA, {-flows * volts // 1000} mW, 6 values"]))
+        length, done, wanted = struct.unpack("<3I", memory(0x91600000, 12))
+        kept = memory(0x91608000, length).decode()
         check("USB debugging: off, and nothing half written", (wanted, done), (0, length))
         qmp("quit"); vm.wait(10)
         # What the programs print, as USB debugging would send it. The rest is from the kernel.
-        printed = lambda text: sorted(line for line in text.splitlines() if re.match(r"(display|touch|storage|clock|power|button|gui|wifi): ", line))
+        printed = lambda text: sorted(line for line in text.splitlines() if re.match(r"\[ *[\d.]+\] (display|touch|storage|clock|power|button|gui|wifi): ", line))
         check("USB debugging: all lines are in the shared memory", printed(kept), printed(log()))
-        check("USB debugging: no program is missing", {line.split(":")[0] for line in printed(kept)}, {"display", "touch", "storage", "clock", "power", "button", "gui", "wifi"})
+        check("USB debugging: no program is missing", {line.split("] ")[1].split(":")[0] for line in printed(kept)}, {"display", "touch", "storage", "clock", "power", "button", "gui", "wifi"})
         if ours:
             told = set(re.findall(r"addr:0x68\) data:0x(\w\w)", open(tmp + "/i2c").read()))
             check("clock: a running chip is only read", told, {"00", "0f"})
@@ -285,7 +285,7 @@ def run(rev):
         filled, light, bright, later = sent[:13], sent[13:41], sent[41:45], sent[45:]
         later = [v for v in later if v not in {n for pair in LIGHT for n in pair} | {0x1f}]  # and what the power button did, above
         check("the GUI sets the brightness", bright, [0x19, 128, 0x18, 128 >> 5])
-        check("power: the battery's chip is only read", set(later) <= {6, 8, 9, 10}, True)
+        check("power: the battery's chip is only read", set(later) <= {5, 6, 8, 9, 10}, True)
         # 1472 mA and 4192 mV, or off for the battery that is too warm. The program reads it back.
         check("power: the charger has our limits", ["".join(x.split(", "))[:24] for x in re.findall(r"power: battery .* \[(.*)\]", log())[:1]], ["5005601e17115a8d00449346" if ours else "4805600e0811428d00449356"])
         check("power: no trouble", (log().count("charger had"), "does not answer" in log()), (1, False))

@@ -174,7 +174,8 @@ fn only_our_own_disks_are_ours() {
     std::fs::remove_dir_all(dir).unwrap();
     let first: [u8; BLOCK] = image[..BLOCK].try_into().unwrap();
     let found = layout(&first, LARGE).expect("our own image");
-    let Layout { system: (block, size, _), files } = found;
+    let Layout { system: (block, size, _), files, end } = found;
+    assert_eq!(end, files.0);
     assert_eq!((size, files), (3_000_001, (65 * 2048, 1024 * 2048)));
     let at = block as usize * BLOCK;
     assert!(image[at..at + size as usize] == vec![7; 3_000_001]);
@@ -207,7 +208,7 @@ fn installed(size: usize) -> (Sim, Vec<u8>) {
     let first = &mut disk[..BLOCK];
     first.fill(0);
     first[400..408].copy_from_slice(b"L5OSdisk");
-    for (at, word) in [(408, 9000), (412, size as u32), (416, crc32(0, &system)), (440, 0x5e_1405), (470, 65 * 2048), (474, 100)] { first[at..at + 4].copy_from_slice(&u32::to_le_bytes(word)); }
+    for (at, word) in [(408, 9000), (412, size as u32), (416, crc32(0, &system)), (440, 0x5e_1405), (454, 8192), (458, 65 * 2048 - 8192), (470, 65 * 2048), (474, 100)] { first[at..at + 4].copy_from_slice(&u32::to_le_bytes(word)); }
     (first[466], first[510], first[511]) = (0x7f, 0x55, 0xaa);
     disk[9000 * BLOCK..][..size].copy_from_slice(&system);
     (Sim(Rc::new(RefCell::new(Chip { disk, ..Chip::default() }))), system)
@@ -297,7 +298,7 @@ fn a_bad_update_changes_nothing() {
 fn places_never_overlap() {
     for start in [1, 9000, 60_000, 67_583, 67_584, 90_000, 100_352, 120_000] {
         for size in [512u32, 3_000_000, 16 << 20, 30 << 20] {
-            let now = Layout { system: (start, size, 0), files: (133_120, 100) };
+            let now = Layout { system: (start, size, 0), files: (200_000, 100), end: 133_120 };
             for new in [1, 5_000_000, 16 << 20] {
                 let Some(place) = free_place(&now, new) else { continue };
                 let (end, now_end) = (place as u64 * 512 + new as u64, start as u64 * 512 + size as u64);
@@ -307,5 +308,5 @@ fn places_never_overlap() {
             assert!(size > 16 << 20 || start == 90_000 || free_place(&now, 5_000_000).is_some());
         }
     }
-    assert_eq!(free_place(&Layout { system: (1, 1, 0), files: (3000, 100) }, 100), None);
+    assert_eq!(free_place(&Layout { system: (1, 1, 0), files: (3000, 100), end: 3000 }, 100), None);
 }

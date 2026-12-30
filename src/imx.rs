@@ -17,6 +17,10 @@ pub fn gate_on(index: usize) {
     CCM.write(0x4000 + index * 16 + 4, 3);
 }
 
+pub fn gate_off(index: usize) {
+    CCM.write(0x4000 + index * 16 + 8, 3);
+}
+
 pub fn clock_root(offset: usize, source: u32, pre: u32, post: u32) {
     CCM.write(offset, 1 << 28 | source << 24 | (pre - 1) << 16 | (post - 1));
 }

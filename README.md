@@ -43,7 +43,9 @@ it on. While the phone still has PureOS nothing is written to its own storage, a
 Volume Down it starts PureOS. Files are then only kept in memory, until you switch it off.
 
 ## Install it on the phone's own storage (this erases PureOS)
-Files are then kept: they get their own 1 GB partition, which later installs leave alone.
+Files are then kept: they get their own 1 GB partition, which later installs leave alone. Give them more room in
+Disk > Partitions. After that, use `./update.sh` for new versions: `flash.sh` forgets spare partitions, and looks for the files
+only at their first place (where they stay, if you only change their size).
 Works on a real phone. Try the same image from an SD card first: afterwards the phone no longer starts
 from SD cards, because our own boot loader (`src/bin/boot.rs`) replaces U-Boot. Purism's first stage stays,
 because the memory setup in it is closed.
@@ -103,7 +105,7 @@ starts, so a second buzz means that it crashed and restarted.
 | Green and blue | Display and touchscreen both work |
 
 Display setup has 10 steps. If one fails, the LED blinks its number (1 to 5 blinks in
-**blue** or 1 to 5 blinks in **green**) and the phone tries again by itself, until it works.
+**blue** or 1 to 5 blinks in **green**) and the phone tries again by itself, until it works. The first five tries are quick and without blinking.
 
 | Blinks | Step | Blinks | Step |
 |---|---|---|---|
@@ -118,6 +120,10 @@ If red stays on, a step froze the phone or the display driver crashed.
 The serial console (UART1, 115200) prints the same information.
 To switch off, hold the power button for a second and choose Shut down. If that does nothing, hold it for
 five seconds, or take out the battery.
+
+While the phone charges, the charger chip lights red by itself, without our system. Steady means charging. Blinking about once
+a second means that it has stopped because something is wrong, for example a battery that is too hot; then
+`phone.py log` has a line "power: charger fault" with the reason.
 
 ## Lock screen, sleep and charging
 The phone starts locked: swipe up from the lower half of the screen. Settings > Passcode adds four digits. That keeps
@@ -143,7 +149,23 @@ Every minute there is a line about power. "mA" is what flows into the battery; w
 then it is all that the phone uses. After that: how it may charge, what the cable allows, and the charger's registers.
 The last hours are kept, so unplug the phone for a while, then connect and read.
 
-Apart from the update below, the computer can not control the phone. If it does not work, the number after "Details" says
+### Control the phone
+    python3 tools/phone.py unlock , tap Settings , screen a.png
+
+shows a picture of the screen, taps, swipes, types, presses the power button and restarts the phone. `phone.py` alone lists all
+that it can do. For finding faults:
+
+    python3 tools/phone.py log              # the newest 256 KB of texts, with the time since the start
+    python3 tools/phone.py log before       # of the start before this one, from the storage
+    python3 tools/phone.py work 10          # which programs keep the processor busy
+    python3 tools/phone.py measure 20       # what the phone uses, from the battery alone
+    python3 tools/phone.py sleep 120        # the same asleep
+
+The passcode still has to be typed, and there is no command that reads files. But whoever has the cable sees what is on the
+screen and can use the phone when it is not locked. The texts are also kept as "System log" in Files > Config: saved
+before sleep, restart and shutdown, and every ten minutes if there is something new. They have no passwords or network names.
+
+If it does not work, the number after "Details" says
 how far it got. It is the sum of: 1 bus reset, 2 connected, 4 asked what we are, 8 accepted, 16 a command
 failed. 1001 to 1004: the controller does not start (`Error` in `src/usb.rs`; 4 is the power).
 
@@ -163,6 +185,7 @@ when you do not need it.
 
 ## Test without the phone
     ./run-qemu.sh            # the GUI in a window, the mouse is the finger, its right button the power button
+    python3 tools/phone.py state     # controls that one too, if no phone is connected
     ./build.sh qemu && python3 tests/gui.py     # GUI, and files after a power cut
     rustc --edition 2021 --test -O tests/fs.rs -o build/fs-test && build/fs-test
     tests/exfat.sh           # macOS checks and reads volumes that our filesystem made
@@ -173,6 +196,7 @@ when you do not need it.
     rustc --edition 2021 --test -O tests/brcm.rs -o build/brcm-test && build/brcm-test
     rustc --edition 2021 --test -O tests/net.rs -o build/net-test && build/net-test   # --ignored: asks the real internet
     rustc --edition 2021 --test -O tests/emmc.rs -o build/emmc-test && build/emmc-test
+    rustc --edition 2021 --test -O tests/parts.rs -o build/parts-test && build/parts-test
     rustc --edition 2021 --test -O tests/squash.rs -o build/squash-test && build/squash-test   # brew install squashfs
     rustc --edition 2021 --test -O tests/usb.rs -o build/usb-test && build/usb-test
     rustc --edition 2021 --test -O tests/update.rs -o build/update-test && build/update-test
@@ -198,6 +222,7 @@ when you do not need it.
 | `src/rt.rs` | seL4 system calls, event loop, console, delays |
 | `src/imx.rs` | clocks, pins, GPIO, LED, I2C |
 | `src/fs.rs` | the filesystem: exFAT, with one directory and room for 65536 files |
+| `src/parts.rs` | the partitions, and how they change without losing files |
 | `src/store.rs` | how the GUI asks the storage program for files |
 | `src/gfx.rs`, `src/input.rs`, `src/date.rs` | drawing, touch events, dates |
 | `src/bin/gui/` | the apps: `main.rs` what they do, `view.rs` how they look, `keyboard.rs` text fields for all of them, `lock.rs` lock screen and sleep |
@@ -214,7 +239,8 @@ when you do not need it.
 | `src/join.rs`, `src/wpa.rs`, `src/sae.rs`, `src/net.rs` | join a network, WPA2 and WPA3, and address and time |
 | `src/bin/storage.rs`, `src/emmc.rs`, `src/usdhc.rs` | files on the phone, its storage chip, and the controller of that and the Wi-Fi card |
 | `src/nor.rs`, `src/squash.rs` | the flash chip with the Wi-Fi firmware (read only), and how to unpack it |
-| `src/usb.rs`, `src/bin/usb.rs`, `src/log.rs` | USB debugging: the serial port, its clocks and power, and the shared text |
+| `src/usb.rs`, `src/bin/usb.rs`, `src/log.rs`, `src/control.rs`, `src/bin/gui/remote.rs` | USB debugging: the serial port, its clocks and power, the shared text, and the commands |
+| `tools/phone.py` | controls the phone from the computer |
 | `src/bin/boot.rs` | our boot loader |
 | `tools/sdimage.py`, `tools/bootarea.py` | make the disk image; put our loader into the phone's boot area |
 | `src/bin/qemu_*.rs` | stand-ins used only in QEMU |

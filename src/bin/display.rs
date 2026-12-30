@@ -3,7 +3,7 @@
 //! by itself. The GUI calls it to switch the picture off and on again.
 //!
 //! LED: red while the 10 steps of `run_step` run. If a step fails, its number
-//! blinks (1 to 5 in blue, 6 to 10 as 1 to 5 in green) and it is tried again.
+//! blinks (1 to 5 in blue, 6 to 10 as 1 to 5 in green) and it is tried again. The first tries do not blink.
 //! Green at the end = display on.
 //! Register values follow the Linux drivers named at each section.
 #![no_std]
@@ -94,14 +94,22 @@ fn clocks(mode: &Mode) -> Result<(), Failed> {
     Ok(())
 }
 
-/// Switch on the MIPI power domain. The power controller (GPC) crashes drivers
+/// Switch a part of the processor on or off. The power controller (GPC) crashes drivers
 /// that access it from user mode, so the firmware does it (gpc.c in TF-A).
-fn power_domain() -> Result<(), Failed> {
+fn power_domain(number: usize, on: bool) -> Result<(), Failed> {
     const SIP_GPC: usize = 0xc200_0000;
     const PM_DOMAIN: usize = 3;
-    const MIPI: usize = 0;
-    const ON: usize = 1;
-    check(firmware_call([SIP_GPC, PM_DOMAIN, MIPI, ON]) == 0)
+    check(firmware_call([SIP_GPC, PM_DOMAIN, number, on as usize]) == 0)
+}
+// Numbers from Linux's imx8mq-power.h.
+const MIPI: usize = 0;
+const GPU: usize = 5;
+const VPU: usize = 6;
+
+/// The processor: 1000 MHz from its own PLL, or 400 MHz, which costs 20 mA less in sleep.
+fn processor(fast: bool) {
+    clock_root(0x8000, 5, 1, 1); // system PLL 1, 400 MHz
+    CCM.write(0x9880, (fast as u32) << 24);
 }
 
 // ---- MIPI DSI host and PHY (nwl-dsi.c, phy-fsl-imx8-mipi-dphy.c) ----
@@ -195,6 +203,10 @@ fn dsi_start() -> Result<(), Failed> {
 
 /// Send one command to the panel in low power mode.
 fn command(kind: u32, data: &[u8]) -> Result<(), Failed> {
+    // "Done" comes a little before the link is idle. A command that is sent in between gets stuck at times. Linux
+    // is slower, because it waits for an interrupt.
+    wait_us(5000, || DSI.read(0x28c) & 1 == 0);
+    delay_us(200);
     let short = data.len() <= 2;
     let mut count = data.len() as u32;
     if short {
@@ -207,7 +219,17 @@ fn command(kind: u32, data: &[u8]) -> Result<(), Failed> {
     DSI.read(0x2a0); // clear old status
     DSI.write(0x284, kind << 18 | count);
     DSI.write(0x288, 1);
-    check(wait_us(100_000, || DSI.read(0x2a0) & 2 != 0))
+    // It goes out between two pictures, so within 17 ms.
+    let mut status = 0;
+    let done = wait_us(40_000, || {
+        status |= DSI.read(0x2a0);
+        status & 2 != 0
+    });
+    if !done && !cfg!(feature = "emulated") {
+        let picture = (LCDIF.read(0), LCDIF.read(0x1b0));
+        println!("display: command {:02x} is stuck, link {status:#x}, PLL {}, picture {:x} {:x}", data[0], PHY.read(0x30), picture.0, picture.1);
+    }
+    check(done)
 }
 
 // ---- LCDIF (mxsfb_kms.c) ----
@@ -316,7 +338,7 @@ fn panel_mode() -> &'static Mode {
 
 fn run_step(step: u32, mode: &Mode) -> Result<(), Failed> {
     match step {
-        1 => power_domain()?,
+        1 => power_domain(MIPI, true)?,
         2 => clocks(mode)?,
         3 => dsi_reset(),
         4 => phy_setup(),
@@ -336,10 +358,12 @@ fn run_step(step: u32, mode: &Mode) -> Result<(), Failed> {
     Ok(())
 }
 
-/// Run these steps, and again from the DSI reset if one fails.
+/// Run these steps, and again from the DSI reset if one fails: a few times at once, because after a sleep the link often
+/// needs a second try, and then slowly with a signal from the LED.
 fn bring_up(mode: &Mode, first: u32, last: u32) {
     let mut test_failure = cfg!(feature = "emulated") && first == 1; // step 9 fails once in the tests
     let mut step = first;
+    let mut quick = 5;
     while step <= last {
         let failed = run_step(step, mode).is_err() || step == 9 && core::mem::take(&mut test_failure);
         if !failed {
@@ -347,10 +371,14 @@ fn bring_up(mode: &Mode, first: u32, last: u32) {
             continue;
         }
         println!("display: FAILED at step {step}, trying again");
-        led_red(false);
-        if step <= 5 { blink(led_blue, step) } else { blink(led_green, step - 5) }
-        delay_ms(500);
-        led_red(true);
+        if quick > 0 {
+            quick -= 1;
+        } else {
+            led_red(false);
+            if step <= 5 { blink(led_blue, step) } else { blink(led_green, step - 5) }
+            delay_ms(500);
+            led_red(true);
+        }
         step = step.min(3); // from the DSI reset on, everything can be repeated
     }
     led_red(false);
@@ -371,12 +399,18 @@ fn sleep(mode: &Mode) {
     for line in [24, 29, 20] {
         gpio_out(GPIO1, line, false);
     }
+    // Their clocks cost 45 mA. Nothing may touch the LCDIF until they are on again.
+    gate_off(63);
+    gate_off(93);
     println!("display: off{}", if done.is_err() { ", but the panel did not answer" } else { "" });
 }
 
 /// From the GUI: 1 for a picture, 0 for none.
 fn called((mode, slow): &mut State, [on, ..]: [usize; 3]) -> usize {
     if on == 1 {
+        processor(true);
+        gate_on(63);
+        gate_on(93);
         if core::mem::take(slow) {
             println!("display: memory at full speed{}", if memory::change(firmware_call, 0) { "" } else { ": refused" });
         }
@@ -384,6 +418,7 @@ fn called((mode, slow): &mut State, [on, ..]: [usize; 3]) -> usize {
         println!("display: on");
     } else {
         sleep(mode);
+        processor(false);
         // Nothing needs much of the memory now, and its speed costs power.
         if let Some((speed, number)) = memory::slow(firmware_call).filter(|_| !*slow) {
             println!("display: memory slows down to {speed} million transfers per second");
@@ -393,12 +428,18 @@ fn called((mode, slow): &mut State, [on, ..]: [usize; 3]) -> usize {
     0
 }
 
-/// No program uses the USB hub inside the phone and the GPS chip: no power for them, as in Linux.
+/// No program uses the USB hub inside the phone, the GPS chip, and the graphics and video parts: no power for them,
+/// as in Linux. The clock program then switches off the supplies of the last two.
 fn switch_off_unused() {
     pin(0x060, 0x2c8, 0, 0x83);
     gpio_out(GPIO1, 14, false); // USB hub
     pin(0x124, 0x38c, 5, 0x83);
     gpio_out(GPIO3, 12, false); // GPS
+    for part in [GPU, VPU] {
+        if power_domain(part, false).is_err() {
+            println!("display: part {part} can not be switched off");
+        }
+    }
 }
 
 /// The panel, and whether the memory is slow.

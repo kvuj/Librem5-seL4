@@ -8,8 +8,10 @@
 use l5os::battery::{shared, Battery, State};
 use l5os::charger::{self, choose, enough, wanted, Charge, COUNT, ORDER};
 use l5os::imx::{board_revision, clock_root, gate_on, I2cError, I2C4};
-use l5os::rt::{call, delay_ms};
+use l5os::control::{self, number, Answer};
+use l5os::rt::{call, delay_ms, now_us, ticks_to_us};
 use l5os::{log, pd, println};
+use core::fmt::Write;
 
 const CLOCK: usize = 0; // its program also has the bus with the USB-C chip
 const CABLE: usize = 1;
@@ -22,11 +24,32 @@ struct Power {
     seconds: u32,
     charge: Charge,
     trouble: bool,
+    fault: u8, // what the charger complained about last
     limited: bool, // charging has stopped at the user's limit
     user: (u8, bool), // what the user wanted at the last check
-    own: i32,         // see `measure`
-    rest: u32,        // when to do that again
+    own: Measuring,
+    rest: u32,        // when to measure again by itself
+    asleep: Option<Sleep>,
     slept: (u32, u32), // the sum of the mA in this sleep, and how many values that is
+}
+
+/// See `measure`.
+#[derive(Default, Clone, Copy)]
+struct Measuring {
+    left: u32, // seconds, 0 when it is over
+    most: u32,
+    sum: i32,
+    count: i32,
+    asked: Option<u32>, // the number of the request
+}
+
+/// How it was when the phone fell asleep.
+struct Sleep {
+    time: u64,
+    seconds: u32,
+    percent: i16,
+    charge: i16,
+    work: [u64; 12],
 }
 
 /// Temperature, voltage or current: registers 8 to 10.
@@ -69,6 +92,12 @@ impl Power {
         let milliamperes = gauge(10)? as i32 * 3125 / 2 / microohms() as i32; // negative: the battery gives
         let mut r = [0; 20];
         I2C4.read(CHARGER, 0, &mut r)?;
+        // Its own red light blinks once a second then.
+        if r[12] != core::mem::replace(&mut self.fault, r[12]) {
+            println!("power: charger fault {:#04x}{}{}{}{}", r[12], if r[12] >> 6 & 1 != 0 { ", boost" } else { "" },
+                ["", ", input", ", too hot", ", charged for too long"][(r[12] >> 4 & 3) as usize],
+                if r[12] >> 3 & 1 != 0 { ", battery voltage" } else { "" }, ["", ", battery cold", ", battery hot", "", "", ", battery cold", ", battery hot", ""][(r[12] & 7) as usize]);
+        }
         let state = match (r[11] >> 3 & 3, allowed) {
             _ if r[11] & 1 << 2 == 0 => State::Used, // no power from the cable
             _ if limited => State::Limit,
@@ -96,25 +125,86 @@ impl Power {
 
 impl Power {
     /// For USB debugging: what the phone itself uses. With a cable only the charger knows that, so
-    /// let the battery do the work for 8 seconds, every ten minutes.
+    /// let the battery do the work for some seconds: every ten minutes, or when the computer asks.
     fn measure(&mut self) -> Result<(), I2cError> {
         const NO_CABLE: u8 = 1 << 7;
+        const SETTLE: u32 = 2; // seconds
+        if self.own.left == 0 {
+            let good = shared().get().is_some_and(|b| b.plugged() && b.percent >= 20);
+            if self.seconds % 60 != 11 || self.seconds < self.rest || !log::shared().wanted() || !good {
+                return Ok(());
+            }
+            self.own = Measuring { left: 8, most: 8, ..Measuring::default() };
+        }
+        let mut own = self.own;
         let mut input = [0];
         I2C4.read(CHARGER, 0, &mut input)?;
-        match self.seconds % 60 {
-            11 if self.seconds >= self.rest && log::shared().wanted() && shared().get().is_some_and(|b| b.plugged() && b.percent >= 20) => {
-                (self.own, self.rest) = (0, self.seconds + 590);
-                I2C4.write(CHARGER, 0, &[input[0] | NO_CABLE])?;
+        if own.left == own.most {
+            self.rest = self.seconds + 590;
+            I2C4.write(CHARGER, 0, &[input[0] | NO_CABLE])?;
+        } else if own.most - own.left >= SETTLE {
+            (own.sum, own.count) = (own.sum - gauge(10)? as i32, own.count + 1);
+        }
+        own.left -= 1;
+        self.own = own;
+        if own.left == 0 {
+            I2C4.write(CHARGER, 0, &[input[0] & !NO_CABLE])?;
+            let milliamperes = (own.sum as i64 * 3125 / 2 / own.count.max(1) as i64 / microohms() as i64) as i32;
+            let milliwatts = milliamperes * (gauge(9)? as u16 as i32 * 5 / 64) / 1000;
+            println!("power: the phone itself uses {milliamperes} mA, {milliwatts} mW, {} values", own.count);
+            if let Some(id) = own.asked {
+                let mut answer = Answer::to(id);
+                let _ = write!(answer, "{milliamperes} mA, {milliwatts} mW, {} values", own.count);
+                answer.done(true);
             }
-            13..=18 if input[0] & NO_CABLE != 0 => self.own -= gauge(10)? as i32,
-            // Otherwise `check` was faster. It always allows the cable again.
-            19 if input[0] & NO_CABLE != 0 => {
-                I2C4.write(CHARGER, 0, &[input[0] & !NO_CABLE])?;
-                let milliamperes = self.own * 3125 / 12 / microohms() as i32;
-                let milliwatts = milliamperes * (gauge(9)? as u16 as i32 * 5 / 64) / 1000;
-                println!("power: the phone itself uses {milliamperes} mA, {milliwatts} mW");
+        }
+        Ok(())
+    }
+
+    /// The computer asks: `measure` and for how many seconds. Not if the battery is low: then the cable has to stay.
+    fn asked(&mut self, id: u32, what: &str) {
+        let mut words = what.split(' ');
+        match (words.next(), number(words.next())) {
+            (Some("measure"), Some(seconds @ 4..=300)) if shared().get().is_some_and(|b| b.percent >= 20) => {
+                let seconds = seconds as u32;
+                self.own = Measuring { left: seconds, most: seconds, asked: Some(id), ..Measuring::default() };
             }
-            _ => {}
+            _ => Answer::to(id).done(false),
+        }
+    }
+
+    /// What a sleep has cost, and which programs did not sleep: at its end, and every ten minutes.
+    fn sleep(&mut self) -> Result<(), I2cError> {
+        let work = || {
+            let mut work = [0; 12];
+            work.iter_mut().zip(log::shared().programs()).for_each(|(to, (_, busy, _))| *to = busy);
+            work
+        };
+        let now_asleep = shared().is_asleep();
+        let Some(start) = &self.asleep else {
+            if now_asleep {
+                self.asleep = Some(Sleep { time: now_us(), seconds: self.seconds, percent: gauge(6)? >> 8, charge: gauge(5)?, work: work() });
+            }
+            return Ok(());
+        };
+        if now_asleep && (self.seconds == start.seconds || (self.seconds - start.seconds) % 600 != 0) {
+            return Ok(());
+        }
+        let time = (now_us() - start.time).max(1);
+        // The gauge counts in 5 microvolt hours over the resistor.
+        let used = (start.charge as i32 - gauge(5)? as i32) * 5000 / microohms() as i32;
+        let mut line = control::Buffer::<300>::new();
+        let _ = write!(line, "{} {} s, battery {} to {} %, {used} mAh, processor busy", if now_asleep { "asleep for" } else { "slept" }, time / 1_000_000, start.percent, gauge(6)? >> 8);
+        for ((name, _, _), (now, before)) in log::shared().programs().zip(work().into_iter().zip(start.work)) {
+            let part = ticks_to_us(now - before) * 100_000 / time; // thousandths of a percent
+            if part > 0 {
+                let name = core::str::from_utf8(&name).unwrap_or("?").trim_end_matches('\0');
+                let _ = write!(line, " {name} {}.{:03} %", part / 1000, part % 1000);
+            }
+        }
+        println!("power: {}", line.as_str());
+        if !now_asleep {
+            self.asleep = None;
         }
         Ok(())
     }
@@ -160,8 +250,18 @@ fn init() -> Power {
 }
 
 /// The clock program calls this every second.
-fn notified(power: &mut Power, _: usize) {
-    if power.seconds % 10 == 0 || shared().wanted() != power.user {
+fn notified(power: &mut Power, ch: usize) {
+    if ch == log::CHANNEL {
+        if let Some((id, what)) = control::asked() {
+            power.asked(id, what);
+        }
+        return;
+    }
+    let _ = power.sleep(); // `check` says if the chip does not answer
+    // While it is measured nothing is charged, so the check can wait.
+    let measuring = power.own.left > 0;
+    if !measuring && power.seconds % 10 == 0 || shared().wanted() != power.user {
+        power.own.left = 0;
         let failed = power.check().is_err();
         if failed {
             // Never charge without knowing the temperature.
@@ -173,7 +273,8 @@ fn notified(power: &mut Power, _: usize) {
             }
         }
         power.trouble = failed;
-    } else if !power.trouble && power.seconds % 60 < 20 && power.measure().is_err() {
+    } else if !power.trouble && power.measure().is_err() {
+        power.own.left = 0;
         power.seconds += 10 - power.seconds % 10 - 1; // check at the next call
     }
     power.seconds += 1;

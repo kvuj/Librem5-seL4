@@ -58,17 +58,46 @@ impl Header {
 pub struct Receiver {
     head: [u8; 24], // the last that came
     count: usize,
+    line: Line,
+}
+
+/// A line of text from the computer, for control.rs.
+struct Line([u8; 300], usize);
+
+impl Default for Line {
+    fn default() -> Line {
+        Line([0; 300], 0)
+    }
+}
+
+impl Line {
+    /// True at its end. What is no text starts it anew.
+    fn push(&mut self, byte: u8) -> bool {
+        match byte {
+            b'\n' => return true,
+            b' '..=b'~' if self.1 < self.0.len() => {
+                self.0[self.1] = byte;
+                self.1 += 1;
+            }
+            _ => self.1 = 0,
+        }
+        false
+    }
 }
 
 impl Receiver {
-    /// Handle what the computer sent, in pieces of any size. Anything but a new system is ignored.
-    pub fn take(&mut self, header: &Header, memory: &mut [u8], mut data: &[u8]) {
+    /// Handle what the computer sent, in pieces of any size: a new system, or lines of text for `command`.
+    pub fn take(&mut self, header: &Header, memory: &mut [u8], mut data: &[u8], mut command: impl FnMut(&str)) {
         while let Some(&byte) = data.first() {
             match header.state() {
                 State::Nothing => {
                     self.head.rotate_left(1);
                     self.head[23] = byte;
                     data = &data[1..];
+                    if self.line.push(byte) {
+                        let Line(line, length) = core::mem::take(&mut self.line);
+                        command(core::str::from_utf8(&line[..length]).unwrap_or(""));
+                    }
                     if self.head[..16] == MAGIC {
                         let word = |at: usize| u32::from_le_bytes(core::array::from_fn(|i| self.head[at + i]));
                         header.size.store(word(16), Relaxed);

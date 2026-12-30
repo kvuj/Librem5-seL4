@@ -7,7 +7,7 @@ import json, os, socket, struct, subprocess, sys, tempfile, time
 os.chdir(os.path.dirname(os.path.abspath(__file__)) + "/..")
 OUT = os.path.abspath("build/qemu")
 W, H = 720, 1440
-PARTS = ["main", "lock", "passcode", "themes", "notes", "contacts and calendar", "files", "files and apps", "65500 files", "in memory", "settings", "wifi", "maps", "maps: search", "maps: trust", "power", "no disk", "a disk with other data"]
+PARTS = ["main", "partitions", "usb debugging", "lock", "passcode", "themes", "notes", "contacts and calendar", "files", "files and apps", "65500 files", "in memory", "settings", "wifi", "maps", "maps: search", "maps: trust", "power", "no disk", "a disk with other data"]
 if len(sys.argv) < 2:  # each part has its own virtual machine: run them together
     runs = [subprocess.Popen([sys.executable, __file__, part], stdout=subprocess.PIPE, text=True) for part in PARTS]
     for run in runs: print(run.communicate()[0], end="")
@@ -65,7 +65,7 @@ def files(path):
             folders[name] = d[e + more * 32 + 18]; start = heap + (first - 2) * size
             found[name] = d[start:start + length] if length else b""
         e += 32 * (more + 1)
-    return found
+    return {name: data for name, data in found.items() if not name.startswith("System log")}  # saved by itself, see "usb debugging"
 
 def log():
     return open(serial, errors="replace").read() if os.path.exists(serial) else ""
@@ -128,7 +128,7 @@ def shot(name):
     return lambda x, y: d[(y * W + x) * 3:(y * W + x) * 3 + 3].hex()
 
 def check(what, got, want):
-    print(("ok   " if got == want else "FAIL ") + what + ("" if got == want else f": {got} != {want}"))
+    print(("ok   " if got == want else "FAIL ") + what + ("" if got == want else f": {str(got)[:900]} != {str(want)[:900]}"))
     return got == want
 
 ok = True
@@ -172,12 +172,74 @@ try:
         tap(*row(1)); tap(*DELETE); tap(*DELETE); ok &= check("delete in Draw", files(disk) == {"Drawing": saved["Drawing"]}, True)
 
         app("Disk"); shot("32-disk-buttons"); tap(190, 1220); shot("48-filesystem"); tap(*HOME)
-        now = open(disk, "rb").read(); tap(520, 1220); shot("49-partitions")
-        for x, y in ((190, 940), (520, 940), (190, 1090), (520, 1090)): tap(x, y)
-        p = shot("50-placeholder")
-        ok &= check("partitions: says that nothing was changed", any(p(x, y) == "f3c13a" for x in range(40, 500) for y in range(98, 120)), True)
-        ok &= check("partitions: and nothing was", open(disk, "rb").read() == now, True)
+        tap(520, 1220); p = shot("49-no-partitions"); ok &= check("a disk that is not divided has nothing to change", p(360, 520), "10151c")
         tap(*HOME); cut_power(); ok &= check("no faults", "FAULT" in log().upper(), False)
+    elif part == "partitions":
+        # A chip as large as the phone's, as tools/sdimage.py makes it. The tests in parts.rs try the difficult cases.
+        chip, MB = tmp + "/chip", 2048
+        subprocess.run([sys.executable, "tools/sdimage.py", chip, "build/qemu/loader.img", "boot.cmd"], check=True)
+        os.truncate(chip, 29820 << 20)
+        def sectors(at, count): f = open(chip, "rb"); f.seek(at * 512); return f.read(count * 512)
+        def table(): return [struct.unpack_from("<II", sectors(0, 1), 446 + 16 * i + 8) for i in range(1, 4)]
+        def named(first):
+            """What is in a filesystem that is somewhere on the chip. All our files are near its start."""
+            open(tmp + "/part", "wb").write(sectors(first, 40 * MB)); return files(tmp + "/part")
+        def line(n): return 360, 520 + n * 112
+        def button(n): return 360, 480 + n * 140
+        def said(): p = shot("tmp"); return any(p(x, y) == "f3c13a" for x in range(40, 500) for y in range(98, 120))
+        SMALLEST, LARGEST, MORE, DO = (190, 695), (520, 695), (520, 545), (360, 865)
+        start(chip); system = sectors(1, 65 * MB - 1)
+        app("Draw"); tap(*NEW); line_across(); tap(*SAVE); app("Notes"); tap(*NEW); key("h"); write("allo"); tap(*SAVE)
+        kept = named(65 * MB); ok &= check("partitions: there are files", {n: len(d) for n, d in kept.items()}, {"Drawing": 363600, "Hallo": 5})
+        app("Disk"); tap(520, 1220); shot("49-partitions"); tap(*line(0)); shot("50-partition"); tap(*button(0)); tap(*LARGEST); shot("51-size"); before = table(); tap(*DO)
+        ok &= check("partitions: it asks first", table(), before)
+        tap(*DO); time.sleep(1); ok &= check("partitions: files get all of the chip", (table(), said()), ([(65 * MB, 29755 * MB), (0, 0), (0, 0)], True))
+        ok &= check("partitions: and they are the same files", named(65 * MB) == kept, True)
+        tap(*line(0)); tap(*button(0)); tap(*SMALLEST); tap(*MORE); tap(*DO); tap(*DO); time.sleep(1)
+        ok &= check("partitions: smaller again", (table(), named(65 * MB) == kept), ([(65 * MB, 1088 * MB), (0, 0), (0, 0)], True))
+        tap(*line(1)); tap(*SMALLEST); tap(*DO); time.sleep(1); ok &= check("partitions: a new one", table(), [(65 * MB, 1088 * MB), (1153 * MB, 64 * MB), (0, 0)])
+        tap(*line(1)); shot("52-spare"); tap(*button(3)); tap(*button(3)); time.sleep(1); ok &= check("partitions: a copy", named(1153 * MB) == kept, True)
+        tap(*line(0)); tap(*button(1)); ok &= check("partitions: erasing asks first", named(65 * MB) == kept, True)
+        tap(*button(1)); time.sleep(1); ok &= check("partitions: all erased", (named(65 * MB), said()), ({}, True))
+        tap(*line(1)); tap(*button(2)); tap(*button(2)); time.sleep(1); ok &= check("partitions: the copy is used", table()[:2], [(1153 * MB, 64 * MB), (65 * MB, 1088 * MB)])
+        cut_power(); start(chip); app("Notes"); tap(*NEW); key("b"); tap(*SAVE); now = named(1153 * MB); ok &= check("partitions: also after a restart", ({n: len(d) for n, d in now.items()}, now["Hallo"] == kept["Hallo"]), ({"Drawing": 363600, "Hallo": 5, "B": 1}, True))
+        app("Disk"); tap(520, 1220); tap(*line(1)); tap(*button(4)); tap(*button(4)); time.sleep(1); shot("53-one-left"); ok &= check("partitions: deleted", table(), [(1153 * MB, 64 * MB), (0, 0), (0, 0)])
+        ok &= check("partitions: the system was never touched", sectors(1, 65 * MB - 1) == system, True)
+        ok &= check("partitions: no faults", "FAULT" in log().upper(), False)
+    elif part == "usb debugging":
+        usb = tmp + "/usb"
+        line = ["-device", "virtio-serial-device,bus=virtio-mmio-bus.20", "-chardev", f"socket,id=usb,path={usb},server=on,wait=off", "-device", "virtconsole,chardev=usb"]
+        def phone(*words):
+            """The same program that controls the real phone."""
+            done = subprocess.run([sys.executable, "tools/phone.py", "--port", usb, *words], capture_output=True, text=True, timeout=60)
+            return done.stdout + done.stderr
+        start(disk, locked=True, more=line)
+        ok &= check("usb debugging: what the phone shows", "locked true" in phone("state"), True)
+        ok &= check("usb debugging: no such log yet", phone("log", "before"), "There is no such log on the phone.\n")
+        said = phone("unlock", ",", "tap", "Notes", ",", "tap", "+ New", ",", "type", "Hello 1", ",", "tap", "Save"); ok &= check("usb debugging: a note is written", (said, files(disk)), ("", {"Hello 1": b"Hello 1"}))
+        said = phone("state"); ok &= check("usb debugging: names of the user's files are not told", ("+ New" in said, "Hello" in said), (True, False))
+        said = phone("tap", "Nothing"); ok &= check("usb debugging: a button that is not there", said, "There is no button Nothing. See: phone.py state\n")
+        # Its picture has to be the one that the display has.
+        now = shot("tmp"); phone("screen", tmp + "/a.png"); import zlib
+        data = open(tmp + "/a.png", "rb").read(); at, packed = 8, b""
+        while at < len(data): n, = struct.unpack_from(">I", data, at); packed += data[at + 8:at + 8 + n] if data[at + 4:at + 8] == b"IDAT" else b""; at += n + 12
+        rows = zlib.decompress(packed); spots = [(x, y) for y in range(60, H, 7) for x in range(0, W, 5)]
+        ok &= check("usb debugging: the picture is right", all(rows[y * (W * 3 + 1) + 1 + x * 3:][:3].hex() == now(x, y) for x, y in spots), True)
+        lines = [l for l in phone("log").splitlines() if l]
+        ok &= check("usb debugging: every line of the log has a time and is in the kernel's too", (len(lines) >= 3, [l for l in lines if l[0] != "[" or l not in log()]), (True, []))
+        work = phone("work", "2"); ok &= check("usb debugging: work of each program", (work.startswith("In 2."), {"gui", "storage", "maps", "usb"} <= set(work.split())), (True, True))
+        ok &= check("usb debugging: only registers that a program has", phone("peek", "gui", "0x30200000").startswith("gui has only"), True)
+        # Rubbish on the line does no harm.
+        s = socket.socket(socket.AF_UNIX); s.connect(usb); s.sendall(b"\0\xff\n1\n2 ask\n3 ask nobody x\n4 ask storage log 0 99999999999\n5 down 99999 -4\n6 up 1e3 x\n" + b"7 screen " * 400 + b"\n8 ask gui type \xe4\n"); time.sleep(1); s.close()
+        ok &= check("usb debugging: rubbish does no harm", "locked false" in phone("state"), True)
+        phone("button"); time.sleep(1); ok &= check("usb debugging: asleep", "asleep true" in phone("state"), True)
+        saved = phone("log", "saved"); ok &= check("usb debugging: the log is saved before sleep", ("storage: ready" in saved, "gui: asleep" in saved), (True, True))
+        phone("unlock"); count = log().count("gui: ready"); phone("restart"); end = time.time() + 30
+        while log().count("gui: ready") <= count and time.time() < end: time.sleep(0.2)
+        time.sleep(1); ok &= check("usb debugging: restarted", log().count("gui: ready"), count + 1)
+        ok &= check("usb debugging: only this start is in memory", phone("log").count("gui: ready"), 1)
+        phone("button"); time.sleep(1); before = phone("log", "before"); ok &= check("usb debugging: what was before the restart is still known", ("gui: asleep" in before, "gui: restarting" in before, before != phone("log", "saved")), (True, True, True))
+        ok &= check("usb debugging: no faults", "FAULT" in log().upper(), False)
     elif part == "lock":
         start(disk, locked=True); time.sleep(1.5); home = [(60, 270), (60, 850), (400, 600)]
         lock = shot("60-lock"); ok &= check("starts locked", [lock(*c) for c in home], ["10151c"] * 3)

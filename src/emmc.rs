@@ -108,6 +108,8 @@ pub struct Layout {
     pub system: (u32, u32, u32),
     /// The user's files: first block, and number of blocks.
     pub files: (u32, u32),
+    /// Where the system's part ends, with its room for updates.
+    pub end: u32,
 }
 
 /// None if this is not a disk of ours. Nothing may be written to it then.
@@ -116,9 +118,10 @@ pub fn layout(first: &[u8; BLOCK], blocks: u32) -> Option<Layout> {
     let ours = &first[400..408] == b"L5OSdisk" && word(440) == 0x5e_1405 && first[510..] == [0x55, 0xaa];
     let (system, files) = ((word(408), word(412), word(416)), (word(462 + 8), word(462 + 12)));
     let system_end = system.0 as u64 + (system.1 as u64).div_ceil(BLOCK as u64);
-    let inside = files.0 as u64 + files.1 as u64 <= blocks as u64 && system_end <= files.0 as u64;
+    let end = word(446 + 8).saturating_add(word(446 + 12));
+    let inside = files.0 as u64 + files.1 as u64 <= blocks as u64 && system_end <= end as u64 && end <= files.0;
     let valid = ours && inside && first[462 + 4] == 0x7f && files.1 > 0 && system.0 > 0;
-    valid.then_some(Layout { system, files })
+    valid.then_some(Layout { system, files, end })
 }
 
 /// Goes on from the checksum of what came before, 0 at first.
@@ -130,12 +133,12 @@ pub fn crc32(before: u32, data: &[u8]) -> u32 {
 
 const PLACE: u32 = 0x8000; // blocks: 16 MB
 
-/// Where a new system of this size may go: one of two places before the user's files, not the one
+/// Where a new system of this size may go: one of two places at the end of the system's part, not the one
 /// that is in use. The original system before them stays.
 pub fn free_place(now: &Layout, size: u32) -> Option<u32> {
     let (start, end) = (now.system.0, now.system.0 as u64 + (now.system.1 as u64).div_ceil(BLOCK as u64));
     let fits = size > 0 && size <= PLACE * BLOCK as u32;
-    let mut places = [2, 1].into_iter().filter_map(|n| now.files.0.checked_sub(n * PLACE));
+    let mut places = [2, 1].into_iter().filter_map(|n| now.end.checked_sub(n * PLACE));
     places.find(|&place| fits && place > 0 && (place as u64 >= end || place + PLACE <= start))
 }
 

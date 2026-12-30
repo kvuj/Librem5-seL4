@@ -65,6 +65,60 @@ pub trait Disk {
     fn flush(&mut self) -> Result<(), Error>;
 }
 
+impl<D: Disk> Disk for &mut D {
+    fn read(&mut self, block: u32, buf: &mut [u8]) -> Result<(), Error> {
+        (**self).read(block, buf)
+    }
+    fn write(&mut self, block: u32, data: &[u8]) -> Result<(), Error> {
+        (**self).write(block, data)
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        (**self).flush()
+    }
+}
+
+/// Some blocks of a disk that follow each other.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Part {
+    pub first: u32,
+    pub blocks: u32,
+}
+
+impl Part {
+    /// The block behind it. No chip has more than fit into 32 bits.
+    pub fn end(&self) -> u32 {
+        self.first.saturating_add(self.blocks)
+    }
+    pub fn touches(&self, other: &Part) -> bool {
+        self.first < other.end() && other.first < self.end()
+    }
+}
+
+/// A part of a disk as a disk of its own. Nothing outside of it can be reached.
+pub struct Window<D> {
+    pub disk: D,
+    pub part: Part,
+}
+
+impl<D> Window<D> {
+    fn place(&self, block: u32, len: usize) -> Result<u32, Error> {
+        let end = block as u64 + len.div_ceil(BLOCK) as u64;
+        if end <= self.part.blocks as u64 { Ok(self.part.first + block) } else { Err(Error::Io) }
+    }
+}
+
+impl<D: Disk> Disk for Window<D> {
+    fn read(&mut self, block: u32, buf: &mut [u8]) -> Result<(), Error> {
+        self.disk.read(self.place(block, buf.len())?, buf)
+    }
+    fn write(&mut self, block: u32, data: &[u8]) -> Result<(), Error> {
+        self.disk.write(self.place(block, data.len())?, data)
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        self.disk.flush()
+    }
+}
+
 /// A file name; unused bytes are 0.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Name(pub [u8; NAME]);
@@ -201,9 +255,17 @@ fn read_set(set: &[u8]) -> Option<File> {
     (name.is_valid() && name.as_str().len() == length && (file.size == 0) == (file.cluster == 0)).then_some(file)
 }
 
-/// Create an empty filesystem of `blocks` blocks for at least so many files.
-/// Erases what was there.
-pub fn format(disk: &mut impl Disk, blocks: u32, files: usize) -> Result<(), Error> {
+/// Where things are in a new filesystem.
+struct Shape {
+    shift: u32,
+    fat: u32, // blocks
+    heap: u32,
+    clusters: u32,
+    system: u32,
+    directory: u32, // cluster
+}
+
+fn shape(blocks: u32, files: usize) -> Result<Shape, Error> {
     let mut shift = SMALLEST;
     while blocks >> shift > MOST_CLUSTERS as u32 {
         shift += 1;
@@ -218,6 +280,13 @@ pub fn format(disk: &mut impl Disk, blocks: u32, files: usize) -> Result<(), Err
     if files >= SLOTS || system >= clusters {
         return Err(Error::NoSpace);
     }
+    Ok(Shape { shift, fat, heap, clusters, system, directory })
+}
+
+/// Create an empty filesystem of `blocks` blocks for at least so many files.
+/// Erases what was there.
+pub fn format(disk: &mut impl Disk, blocks: u32, files: usize) -> Result<(), Error> {
+    let Shape { shift, fat, heap, clusters, system, directory } = shape(blocks, files)?;
     let block_of = |cluster: u32| heap + ((cluster - 2) << shift);
 
     // The first block comes last: until then there is no valid filesystem.
@@ -376,6 +445,40 @@ impl<'a, D: Disk> Fs<'a, D> {
     /// All files, sorted by name.
     pub fn files(&self) -> impl Iterator<Item = &File> {
         self.order().iter().map(|&slot| &self.table.files[slot as usize])
+    }
+
+    /// Give back what `mount` got.
+    pub fn unmount(self) -> (D, Table<'a>) {
+        (self.disk, self.table)
+    }
+
+    pub fn disk(&mut self) -> &mut D {
+        &mut self.disk
+    }
+
+    /// The block behind the last one that is used.
+    pub fn end(&self) -> u32 {
+        let last = (0..self.clusters).rev().find(|&i| self.is_used(i as usize)).unwrap_or(0);
+        self.block(last + 3)
+    }
+
+    /// How many blocks, from its start, a new filesystem of this size would fill with these files.
+    pub fn needs(&self, blocks: u32) -> Result<u32, Error> {
+        let new = shape(blocks, FILES)?;
+        let data: u64 = self.files().map(|file| (file.size as u64).div_ceil((BLOCK as u64) << new.shift)).sum();
+        u32::try_from(new.heap as u64 + ((new.system as u64 + data) << new.shift)).map_err(|_| Error::NoSpace)
+    }
+
+    /// Overwrite the contents of small files: the settings can have a password in them. Only for a
+    /// filesystem that is not needed any more.
+    pub fn wipe(&mut self) -> Result<(), Error> {
+        for i in 0..self.order().len() {
+            let file = self.table.files[self.order()[i] as usize];
+            if (1..=8 * BLOCK as u32).contains(&file.size) {
+                self.disk.write(self.block(file.cluster), &[0; 8 * BLOCK][..(file.size as usize).next_multiple_of(BLOCK)])?;
+            }
+        }
+        self.disk.flush()
     }
 
     /// All blocks, bytes in a cluster, and how many files there can be.
@@ -588,5 +691,68 @@ impl<'a, D: Disk> Fs<'a, D> {
             self.disk.write(self.block(old.cluster), &[0; 8 * BLOCK][..bytes])?;
         }
         self.mark(old.cluster, self.clusters_for(old.size as usize), false)
+    }
+}
+
+impl<D: Disk> Fs<'_, Window<D>> {
+    /// Make a new filesystem somewhere else on the disk, with all files of this one. What is read back is
+    /// compared. Until the end there is no valid filesystem at the new place, and this one stays as it is.
+    pub fn copy_to(&mut self, to: Part) -> Result<(), Error> {
+        let from = self.disk.part;
+        let done = self.copy_all(from, to);
+        self.disk.part = from;
+        done
+    }
+
+    fn copy_all(&mut self, from: Part, to: Part) -> Result<(), Error> {
+        let new = shape(to.blocks, FILES)?;
+        if self.needs(to.blocks)? > to.blocks {
+            return Err(Error::NoSpace);
+        }
+        self.disk.part = to;
+        format(&mut self.disk, to.blocks, FILES)?;
+        let mut first = [0; BLOCK];
+        self.disk.read(0, &mut first)?;
+        self.disk.write(0, &[0; BLOCK])?;
+        self.disk.flush()?;
+
+        let block_of = |cluster: u32| new.heap + ((cluster - 2) << new.shift);
+        let (mut slot, mut cluster) = (1, 2 + new.system);
+        let mut b = [0; BLOCK]; // of the directory
+        self.disk.read(block_of(new.directory), &mut b)?;
+        for i in 0..self.order().len() {
+            let file = self.table.files[self.order()[i] as usize];
+            let mut copy = [[0; PIECE]; 2];
+            let blocks = file.size.div_ceil(BLOCK as u32);
+            for at in (0..blocks).step_by(PIECE / BLOCK) {
+                let length = ((blocks - at) as usize * BLOCK).min(PIECE);
+                let [data, check] = copy.each_mut().map(|c| &mut c[..length]);
+                let old = self.block(file.cluster) + at;
+                self.disk.part = from;
+                self.disk.read(old, data)?;
+                self.disk.part = to;
+                self.disk.write(block_of(cluster) + at, data)?;
+                self.disk.read(block_of(cluster) + at, check)?;
+                if data != check {
+                    return Err(Error::Io);
+                }
+            }
+            if slot % 2 == 0 {
+                b = [0; BLOCK];
+            }
+            let size = file.size.div_ceil((BLOCK as u32) << new.shift);
+            let copy = File { cluster: if file.size > 0 { cluster } else { 0 }, ..file };
+            b[slot % 2 * SLOT..][..SLOT].copy_from_slice(&new_set(&copy));
+            self.disk.write(block_of(new.directory) + (slot / 2) as u32, &b)?;
+            (slot, cluster) = (slot + 1, cluster + size);
+        }
+        for block in 0..(cluster - 2).div_ceil(8 * BLOCK as u32) {
+            let mut b = [0u8; BLOCK];
+            (block * 4096..cluster - 2).take(4096).for_each(|n| b[n as usize % 4096 / 8] |= 1 << (n % 8));
+            self.disk.write(new.heap + block, &b)?;
+        }
+        self.disk.flush()?;
+        self.disk.write(0, &first)?;
+        self.disk.flush()
     }
 }

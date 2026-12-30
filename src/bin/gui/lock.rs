@@ -6,6 +6,7 @@ use core::mem::take;
 use l5os::battery;
 use l5os::gfx::{copy, draw_on, fill, show, HEIGHT, SCREEN};
 use l5os::rt::{call, now_us};
+use l5os::{println, store};
 
 // Pictures beside the screen, see `draw_on`.
 const VISIBLE: usize = 0;
@@ -86,6 +87,7 @@ impl Gui {
     pub fn power_button(&mut self) {
         if take(&mut self.lock.asleep) {
             battery::shared().set_asleep(false);
+            println!("gui: awake");
             self.show_lock();
             call(DISPLAY, [1, 0, 0]);
             call(TOUCH, [self.settings.brightness as usize, 0, 0]);
@@ -96,6 +98,8 @@ impl Gui {
             fill(SCREEN, 0);
             call(DISPLAY, [0; 3]);
             battery::shared().set_asleep(true);
+            println!("gui: asleep");
+            store::save_log();
         }
     }
 

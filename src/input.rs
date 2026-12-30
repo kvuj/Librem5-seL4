@@ -78,6 +78,16 @@ pub fn ring() -> &'static Ring {
     unsafe { &*(RING_ADDR as *const Ring) }
 }
 
+/// A second one for touches that come over USB debugging.
+pub fn remote() -> &'static Ring {
+    unsafe { &*((RING_ADDR + 0x800) as *const Ring) }
+}
+
+/// The next touch, for the GUI.
+pub fn next() -> Option<Touch> {
+    ring().pop().or_else(|| remote().pop())
+}
+
 impl Ring {
     pub fn push(&self, t: Touch) {
         let head = self.head.load(Relaxed);

@@ -35,7 +35,7 @@
     <memory_region name="ecspi1" size="0x1000" phys_addr="0x30820000" />
 
     <!-- USB debugging: what all programs print, the USB-C controller, and memory for its transfers. -->
-    <memory_region name="log" size="0x9000" phys_addr="0x91080000" />
+    <memory_region name="log" size="0x48000" phys_addr="0x91600000" />
     <memory_region name="usb" size="0x10000" phys_addr="0x38100000" />
     <memory_region name="usb_phy" size="0x1000" phys_addr="0x381f0000" />
     <memory_region name="usb_dma" size="0x1000" phys_addr="0x91090000" />
@@ -59,7 +59,7 @@
          The display must stay the highest: the others start after its init. -->
     <protection_domain name="display" priority="30" stack_size="0x4000" smc="true">
         <program_image path="display" />
-        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="log" vaddr="0x91600000" perms="rw" />
         <map mr="gpio1" vaddr="0x30200000" perms="rw" cached="false" />
         <map mr="gpio3" vaddr="0x30220000" perms="rw" cached="false" />
         <map mr="gpio5" vaddr="0x30240000" perms="rw" cached="false" />
@@ -75,11 +75,14 @@
     </protection_domain>
 
     <!-- Above the programs that work for a long time, so that it answers the computer in time.
-         smc: the power domain of USB-C, and the restart after an update. -->
+         smc: the power domain of USB-C, and the restart after an update. It sees the picture and makes
+         touches, for a computer that controls the phone. -->
     <protection_domain name="usb" priority="25" stack_size="0x4000" smc="true">
         <program_image path="usb" />
-        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="log" vaddr="0x91600000" perms="rw" />
         <map mr="ccm" vaddr="0x30380000" perms="rw" cached="false" />
+        <map mr="fb" vaddr="0x90000000" perms="r" />
+        <map mr="touch_ring" vaddr="0x91000000" perms="rw" />
         <map mr="usb" vaddr="0x38100000" perms="rw" cached="false" />
         <map mr="usb_phy" vaddr="0x381f0000" perms="rw" cached="false" />
         <map mr="usb_dma" vaddr="0x91090000" perms="rw" cached="false" />
@@ -90,7 +93,7 @@
     <protection_domain name="touch" priority="20" stack_size="0x4000">
         <program_image path="touch" />
         <map mr="gpio5" vaddr="0x30240000" perms="rw" cached="false" />
-        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="log" vaddr="0x91600000" perms="rw" />
         <map mr="ocotp" vaddr="0x30350000" perms="rw" cached="false" />
         <map mr="gpio1" vaddr="0x30200000" perms="rw" cached="false" />
         <map mr="iomuxc" vaddr="0x30330000" perms="rw" cached="false" />
@@ -100,9 +103,9 @@
     </protection_domain>
 
     <!-- The only program that can reach the main storage. -->
-    <protection_domain name="storage" priority="15" stack_size="0x40000">
+    <protection_domain name="storage" priority="15" stack_size="0x100000">
         <program_image path="storage" />
-        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="log" vaddr="0x91600000" perms="rw" />
         <map mr="iomuxc" vaddr="0x30330000" perms="rw" cached="false" />
         <map mr="ccm" vaddr="0x30380000" perms="rw" cached="false" />
         <map mr="usdhc1" vaddr="0x30b40000" perms="rw" cached="false" />
@@ -114,7 +117,7 @@
 
     <protection_domain name="clock" priority="12" stack_size="0x4000">
         <program_image path="clock" />
-        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="log" vaddr="0x91600000" perms="rw" />
         <map mr="iomuxc" vaddr="0x30330000" perms="rw" cached="false" />
         <map mr="ccm" vaddr="0x30380000" perms="rw" cached="false" />
         <map mr="i2c1" vaddr="0x30a20000" perms="rw" cached="false" />
@@ -126,7 +129,7 @@
     <!-- smc: switch off and restart. -->
     <protection_domain name="button" priority="14" stack_size="0x4000" smc="true">
         <program_image path="button" />
-        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="log" vaddr="0x91600000" perms="rw" />
         <map mr="ccm" vaddr="0x30380000" perms="rw" cached="false" />
         <map mr="snvs" vaddr="0x30370000" perms="rw" cached="false" />
         <irq irq="36" id="1" />
@@ -134,7 +137,7 @@
 
     <protection_domain name="gui" priority="10" stack_size="0x40000">
         <program_image path="gui" />
-        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="log" vaddr="0x91600000" perms="rw" />
         <map mr="fb" vaddr="0x90000000" perms="rw" />
         <map mr="touch_ring" vaddr="0x91000000" perms="rw" />
         <map mr="store" vaddr="0x91010000" perms="rw" />
@@ -149,7 +152,7 @@
     <protection_domain name="power" priority="8" stack_size="0x4000">
         <program_image path="power" />
         <map mr="battery" vaddr="0x91002000" perms="rw" />
-        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="log" vaddr="0x91600000" perms="rw" />
         <map mr="ocotp" vaddr="0x30350000" perms="rw" cached="false" />
         <map mr="iomuxc" vaddr="0x30330000" perms="rw" cached="false" />
         <map mr="ccm" vaddr="0x30380000" perms="rw" cached="false" />
@@ -159,7 +162,7 @@
     <!-- The lowest, so that waiting for the card never slows down anything else. -->
     <protection_domain name="wifi" priority="5" stack_size="0x10000">
         <program_image path="wifi" />
-        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="log" vaddr="0x91600000" perms="rw" />
         <map mr="wifi" vaddr="0x91001000" perms="rw" />
         <map mr="packets" vaddr="0x91400000" perms="rw" />
         <map mr="gpio2" vaddr="0x30210000" perms="rw" cached="false" />
@@ -176,7 +179,7 @@
     <!-- What comes from the internet ends here: no files, no screen, no hardware. -->
     <protection_domain name="maps" priority="6" stack_size="0x20000">
         <program_image path="maps" />
-        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="log" vaddr="0x91600000" perms="rw" />
         <map mr="packets" vaddr="0x91400000" perms="rw" />
         <map mr="maps" vaddr="0x91500000" perms="rw" />
         <map mr="map_pictures" vaddr="0xa4000000" perms="rw" />

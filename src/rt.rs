@@ -1,5 +1,7 @@
 //! Minimal seL4 Microkit runtime: system calls, event loop, console, delays.
 
+use crate::control::{self, Buffer};
+use crate::log::{self, Work};
 use core::arch::asm;
 use core::fmt;
 
@@ -26,7 +28,7 @@ const LABEL_SMC: usize = 47; // ARMSMCCall
 mod patched {
     #[no_mangle]
     #[link_section = ".data"]
-    static mut microkit_name: [u8; 64] = [0; 64];
+    pub static mut microkit_name: [u8; 64] = [0; 64];
     #[no_mangle]
     #[link_section = ".data"]
     static mut microkit_passive: bool = false;
@@ -42,6 +44,12 @@ mod patched {
     #[no_mangle]
     #[link_section = ".data"]
     static mut microkit_ioports: u64 = 0;
+}
+
+/// This program's name in the system file.
+pub fn name() -> &'static str {
+    let name = unsafe { &*(&raw const patched::microkit_name) };
+    core::str::from_utf8(name).unwrap_or("").trim_end_matches('\0')
 }
 
 /// Wake the PD on the other end of channel `ch`.
@@ -131,9 +139,27 @@ fn recv() -> (usize, [usize; 3]) {
     (badge, [a, b, c])
 }
 
+/// `recv`, and the time until the next one is this program's work.
+fn next() -> (usize, [usize; 3]) {
+    static mut WORK: Option<Work> = None;
+    let work = unsafe { &mut *(&raw mut WORK) }.get_or_insert_with(Work::new);
+    loop {
+        work.end();
+        let (mut badge, msg) = recv();
+        work.begin();
+        // USB debugging asks something that every program can answer.
+        if badge >> 63 == 0 && badge >> log::CHANNEL & 1 != 0 && control::serve() {
+            badge &= !(1 << log::CHANNEL);
+        }
+        if badge != 0 {
+            return (badge, msg);
+        }
+    }
+}
+
 /// The same for a program that does not use `run`: which channels it was.
 pub fn wait() -> usize {
-    recv().0
+    next().0
 }
 
 /// Run a PD forever: build its state once, then handle each event and call.
@@ -143,7 +169,7 @@ pub fn run<S>(init: fn() -> S, notified: fn(&mut S, usize), called: fn(&mut S, [
     let irqs = unsafe { (&raw const patched::microkit_irqs).read_volatile() };
     (0..62).filter(|ch| irqs >> ch & 1 != 0).for_each(irq_ack);
     loop {
-        let (badge, msg) = recv();
+        let (badge, msg) = next();
         if badge >> 63 != 0 {
             reply(called(&mut state, msg));
             continue;
@@ -167,27 +193,27 @@ macro_rules! pd {
     };
 }
 
-/// Debug console, printed by the (debug) kernel on the serial port, and sent to a
-/// computer by USB debugging.
-pub struct Console;
+/// Print a line with the seconds since power-on: by the (debug) kernel on the serial port, and in the log for
+/// USB debugging. There it is always in one piece.
+pub fn print(what: fmt::Arguments) {
+    use fmt::Write;
+    let mut line = Buffer::<500>::new();
+    let ms = now_us() / 1000;
+    let _ = write!(line, "[{:5}.{:03}] {what}", ms / 1000, ms % 1000);
+    let _ = [line.as_str(), "\n"].map(|text| text.bytes().for_each(putchar));
+    let mut whole = Buffer::<501>::new();
+    let _ = writeln!(whole, "{}", line.as_str());
+    log::write(whole.as_str());
+    log::wake();
+}
 
-impl fmt::Write for Console {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        for b in s.bytes() {
-            unsafe { asm!("svc #0", inout("x0") b as usize => _, in("x7") SYS_PUTCHAR) }
-        }
-        crate::log::write(s);
-        Ok(())
-    }
+fn putchar(b: u8) {
+    unsafe { asm!("svc #0", inout("x0") b as usize => _, in("x7") SYS_PUTCHAR) }
 }
 
 #[macro_export]
 macro_rules! println {
-    ($($arg:tt)*) => {{
-        use core::fmt::Write;
-        let _ = writeln!($crate::rt::Console, $($arg)*);
-        $crate::log::wake();
-    }};
+    ($($arg:tt)*) => { $crate::rt::print(format_args!($($arg)*)) };
 }
 
 #[panic_handler]
@@ -197,7 +223,6 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     unsafe { asm!("udf #0", options(noreturn)) }
 }
 
-/// Time since power-on in microseconds.
 /// The processor's clock, as fine as it is.
 pub fn ticks() -> u64 {
     let ticks: u64;
@@ -205,10 +230,15 @@ pub fn ticks() -> u64 {
     ticks
 }
 
-pub fn now_us() -> u64 {
-    let (ticks, hz): (u64, u64);
-    unsafe { asm!("isb", "mrs {}, cntpct_el0", "mrs {}, cntfrq_el0", out(reg) ticks, out(reg) hz) }
+pub fn ticks_to_us(ticks: u64) -> u64 {
+    let hz: u64;
+    unsafe { asm!("mrs {}, cntfrq_el0", out(reg) hz) }
     (ticks as u128 * 1_000_000 / hz as u128) as u64
+}
+
+/// Time since power-on in microseconds.
+pub fn now_us() -> u64 {
+    ticks_to_us(ticks())
 }
 
 pub fn delay_us(us: u64) {

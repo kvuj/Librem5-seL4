@@ -7,7 +7,9 @@
     <memory_region name="touch_ring" size="0x1000" phys_addr="0x91000000" />
     <memory_region name="wifi" size="0x1000" phys_addr="0x91001000" />
     <memory_region name="battery" size="0x1000" phys_addr="0x91002000" />
-    <memory_region name="log" size="0x9000" phys_addr="0x91080000" />
+    <memory_region name="log" size="0x48000" phys_addr="0x91600000" />
+    <memory_region name="usb_dma" size="0x1000" phys_addr="0x91700000" />
+    <memory_region name="virtio_usb" size="0x1000" phys_addr="0x0a002000" />
     <memory_region name="display_dma" size="0x1000" phys_addr="0x91100000" />
     <memory_region name="touch_dma" size="0x1000" phys_addr="0x91200000" />
     <memory_region name="store" size="0x60000" phys_addr="0x91010000" />
@@ -31,6 +33,17 @@
         <map mr="display_dma" vaddr="0x91100000" perms="rw" />
     </protection_domain>
 
+    <!-- USB debugging: a virtio console, if QEMU has one. -->
+    <protection_domain name="usb" priority="25" stack_size="0x4000">
+        <program_image path="qemu_usb" />
+        <map mr="log" vaddr="0x91600000" perms="rw" />
+        <map mr="fb" vaddr="0x90000000" perms="r" />
+        <map mr="touch_ring" vaddr="0x91000000" perms="rw" />
+        <map mr="virtio_usb" vaddr="0x0a002000" perms="rw" cached="false" />
+        <map mr="usb_dma" vaddr="0x91700000" perms="rw" />
+        <irq irq="68" id="0" trigger="edge" />
+    </protection_domain>
+
     <protection_domain name="touch" priority="20" stack_size="0x4000" smc="true">
         <program_image path="qemu_touch" />
         <map mr="virtio" vaddr="0x0a003000" perms="rw" cached="false" />
@@ -39,10 +52,11 @@
         <irq irq="79" id="1" trigger="edge" />
     </protection_domain>
 
-    <protection_domain name="storage" priority="15" stack_size="0x40000">
+    <protection_domain name="storage" priority="15" stack_size="0x100000">
         <program_image path="qemu_storage" />
         <map mr="virtio" vaddr="0x0a003000" perms="rw" cached="false" />
         <map mr="disk_dma" vaddr="0x91300000" perms="rw" />
+        <map mr="log" vaddr="0x91600000" perms="rw" />
         <map mr="store" vaddr="0x91010000" perms="rw" />
         <map mr="files" vaddr="0xa2000000" perms="rw" />
     </protection_domain>
@@ -56,7 +70,7 @@
 
     <protection_domain name="gui" priority="10" stack_size="0x40000">
         <program_image path="gui" />
-        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="log" vaddr="0x91600000" perms="rw" />
         <map mr="fb" vaddr="0x90000000" perms="rw" />
         <map mr="touch_ring" vaddr="0x91000000" perms="rw" />
         <map mr="store" vaddr="0x91010000" perms="rw" />
@@ -79,7 +93,7 @@
     <!-- What comes from the internet ends here: no files, no screen, no hardware. -->
     <protection_domain name="maps" priority="6" stack_size="0x20000">
         <program_image path="maps" />
-        <map mr="log" vaddr="0x91080000" perms="rw" />
+        <map mr="log" vaddr="0x91600000" perms="rw" />
         <map mr="packets" vaddr="0x91400000" perms="rw" />
         <map mr="maps" vaddr="0x91500000" perms="rw" />
         <map mr="map_pictures" vaddr="0xa4000000" perms="rw" />
@@ -121,5 +135,18 @@
     <channel>
         <end pd="wifi" id="2" />
         <end pd="maps" id="1" />
+    </channel>
+    <!-- 9: USB debugging. -->
+    <channel>
+        <end pd="gui" id="9" />
+        <end pd="usb" id="1" />
+    </channel>
+    <channel>
+        <end pd="storage" id="9" />
+        <end pd="usb" id="3" />
+    </channel>
+    <channel>
+        <end pd="maps" id="9" />
+        <end pd="usb" id="9" />
     </channel>
 </system>

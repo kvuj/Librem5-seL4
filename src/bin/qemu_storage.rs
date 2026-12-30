@@ -1,11 +1,13 @@
-//! QEMU only: a virtio disk plays the part of the phone's storage.
+//! QEMU only: a virtio disk plays the part of the phone's storage. It may be divided like that one, or
+//! have only the files.
 #![no_std]
 #![no_main]
 
 use core::sync::atomic::{fence, Ordering::SeqCst};
-use l5os::fs::{Disk, Error, BLOCK};
+use l5os::fs::{Disk, Error, Part, BLOCK};
+use l5os::parts::Parts;
 use l5os::mmio::Regs;
-use l5os::pd;
+use l5os::{control, pd};
 use l5os::rt::wait_us;
 use l5os::store::{Kind, Server};
 
@@ -110,4 +112,22 @@ impl Disk for Virtio {
     }
 }
 
-pd!(|| Server::start(Virtio::new(), Kind::Disk, (DEV.read(0x100), 0)), |_, _| {}, Server::answer);
+fn notified(server: &mut Server<Virtio>, _: usize) {
+    if let Some((id, what)) = control::asked() {
+        server.asked(id, what);
+    }
+}
+
+fn init() -> Server<Virtio> {
+    let blocks = DEV.read(0x100);
+    let mut disk = match Virtio::new() {
+        Ok(disk) => disk,
+        Err(error) => return Server::start(Err(error), Kind::Disk, 0),
+    };
+    match Parts::read(&mut disk, blocks) {
+        Ok(Some(_)) => Server::open(disk, blocks),
+        _ => Server::start(Ok((disk, Part { first: 0, blocks })), Kind::Disk, 0),
+    }
+}
+
+pd!(init, notified, Server::answer);
