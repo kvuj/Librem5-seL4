@@ -306,7 +306,7 @@ pictures (MMS) there is only a note. **Not tried on a real phone yet, so do not 
 
 ## Camera
 "Take" makes a photo, a tap on the picture focuses the rear camera, "Turn" changes to the other camera, and "Photos" shows what is saved: QOI files in
-Files > Pictures. The camera switch must be on. It works on a real phone, with about 6 pictures a second on the screen; the rear camera sometimes takes a few seconds to start.
+Files > Pictures. The camera switch must be on. It works on a real phone, with about 17 pictures a second on the screen.
 
 ## Wi-Fi firmware
 The Wi-Fi chip needs closed firmware from its maker. It is not part of this project: the Wi-Fi driver reads

@@ -29,6 +29,7 @@ pub struct Seen {
 }
 
 impl Raw<'_> {
+    #[inline(always)] // the whole system is built to be small, but this is for each pixel
     fn at(&self, x: usize, y: usize) -> i32 {
         let i = y * self.width + x;
         let value = if self.deep {
@@ -40,6 +41,7 @@ impl Raw<'_> {
     }
 
     /// Red, green and blue of four pixels together.
+    #[inline(always)]
     fn four(&self, x: usize, y: usize) -> [i32; 3] {
         let (x, y, (rx, ry)) = (x * 2, y * 2, self.red);
         [self.at(x + rx, y + ry), (self.at(x + 1 - rx, y + ry) + self.at(x + rx, y + 1 - ry)) / 2, self.at(x + 1 - rx, y + 1 - ry)]
@@ -69,23 +71,26 @@ impl Raw<'_> {
     }
 
     /// Fill `out`, `w` wide, with the middle of the picture as large as it fits, upright. `mirror`: as in a mirror.
+    /// Four pixels of the screen get the same color: this has to be fast.
     pub fn preview(&self, look: &Look, mirror: bool, out: &mut [u32], w: usize) {
-        let h = out.len() / w;
+        let (columns, lines) = (w / 2, out.len() / w / 2);
         let (across, along) = (self.height / 2, self.width / 2);
-        let step = ((across << 16) / w).min((along << 16) / h);
-        let (left, top) = ((across << 16) - step * w, (along << 16) - step * h);
-        let (left, top) = (left / 2, top / 2);
+        let step = ((across << 16) / columns).min((along << 16) / lines);
+        let (left, top) = (((across << 16) - step * columns) / 2, ((along << 16) - step * lines) / 2);
         // In small squares, because lines there are columns here.
         const PART: usize = 16;
-        for (part, lines) in out.chunks_mut(w * PART).enumerate() {
-            for from in (0..w).step_by(PART) {
-                for (i, line) in lines.chunks_mut(w).enumerate() {
+        for (part, pairs) in out.chunks_mut(w * 2 * PART).enumerate() {
+            for from in (0..columns).step_by(PART) {
+                for (i, pair) in pairs.chunks_exact_mut(w * 2).enumerate() {
+                    let (upper, lower) = pair.split_at_mut(w);
                     let along_at = (top + (part * PART + i) * step) >> 16;
                     let sx = if self.right { along_at } else { along - 1 - along_at };
-                    for (i, pixel) in line[from..w.min(from + PART)].iter_mut().enumerate() {
-                        let at = (left + (from + i) * step) >> 16;
+                    for x in from..columns.min(from + PART) {
+                        let at = (left + x * step) >> 16;
                         let sy = if self.right != mirror { across - 1 - at } else { at };
-                        *pixel = look.color(self.four(sx, sy));
+                        let color = look.color(self.four(sx, sy));
+                        upper[x * 2..x * 2 + 2].fill(color);
+                        lower[x * 2..x * 2 + 2].fill(color);
                     }
                 }
             }
@@ -149,6 +154,7 @@ impl Look {
         Look { gains, curve }
     }
 
+    #[inline(always)]
     fn color(&self, light: [i32; 3]) -> u32 {
         let [r, g, b]: [i32; 3] = core::array::from_fn(|i| (light[i] * self.gains[i] >> 8).min(959));
         // The filters of a sensor let the other colors through as well.

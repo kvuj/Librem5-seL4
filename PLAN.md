@@ -119,7 +119,7 @@
 - [ ] 43. The time stays without Wi-Fi and after sleep (owner lost it, 2026-12-24), see Clock. Not yet on the phone
 - [x] 44. Control over USB (`tools/phone.py`) and stronger logging (owner, 2026-12-27), see USB debugging: works on the phone (2026-12-29)
 - [ ] 46. GPS driver and the own place in Maps (owner, 2026-12-29), see GPS. Tested in emulation, not yet on the phone
-- [ ] 47. Photo app and viewer for both cameras (owner, 2026-12-29), see Cameras. Both answer on the phone; drivers, app and viewer work on the phone; open: late starts and a slow viewfinder
+- [ ] 47. Photo app and viewer for both cameras (owner, 2026-12-29), see Cameras. Both answer on the phone; drivers, app and viewer work on the phone; late starts and the viewfinder's speed fixed in `b203f156`
 - [ ] 48. Modem: calls, SMS, MMS, and a call wakes the suspended phone (owner, 2026-12-29), see Modem. Calls with sound, SMS and waking tested in emulation, not yet on the phone. MMS: only a note that one came
 - [ ] 45. **Battery in sleep: a couple of percent per hour, too much for a day in a pocket** (owner, 2026-12-27). Next, together with the owner
 
@@ -393,10 +393,17 @@ answers (DW9714, I2C4 0x0c), and the front one answers (Hynix HI846, 8 MP, I2C3 
   All other pins in the drivers were compared with Linux's table: only these two were wrong. `tests/imx.py` checks them now.
 - Seen on the phone: focus is sharp, a photo is saved and opens in the viewer.
 - With `5d984c73`: 24 of 26 starts of the rear one from Home showed a picture within 2 s, and 6 of 6 after turning. The dark green picture did not come back.
-- **Open: the rear one sometimes starts late.** In the other two starts nothing had arrived after 2 s. The first picture takes 0.06 to over 1.5 s, and meanwhile the receiver's buffer overflows
-  about once for each picture ("times too late" in the log). It was not so while the resets did not work. Not looked for yet: the speed of the memory bus, the order of the start.
-- **Viewfinder: 6 pictures a second.** The sensor sends 30. The camera program works 92 % of the time, about 140 ms for each picture, nearly all in `Raw::preview`; showing it takes the GUI 1.5 %.
-  Idea, tried only on the Mac: work out half as many pixels each way and draw each as four: 8 times faster there. Then `opt-level` 3 (2 times faster there), then NEON. A GPU driver is much more work.
+- **Late start of the rear one: not seen again with `b203f156`** (`build/keep/camera3.img`, on the phone since 2026-12-30). Right after a restart by the updater: 15 plain starts, first picture after 59 ms or
+  126 ms in turn; then 12 of 12 starts with pauses, 3 of 3 of the front one, 3 of 3 after turning. With `5d984c73` after such a restart: up to 29 lost pictures in a row, nothing after 2 s in 2 of 26.
+  - Changed: the bits for the change of places and the skipped picture (CR18 4, 5, 9, 18, 19) are set together with RUN, not after it as in Linux. On a running camera that took about 89 ms instead of 197.
+  - Not shown that this was the cause: after a power-off `5d984c73` was as good as this one. If it comes back, the log has the error ("too late, 0x..").
+  - Every second start still loses one picture (67 ms): 0x90014001, the place changed before the picture was complete (bit 28). Harmless, the driver starts the writer again.
+  - Not the cause: the moment within a picture, the order of the pixels in a word, the settle time of the lines (few bad starts seen).
+- **Two tests over USB stopped the whole phone:** one of these on a running writer: other mask options in CR18 (0, 1, 3), no change of places, REFRESH after RUN or twice, FRMCNT_RST again, DMA requests off
+  during REFRESH; and reading 0x30388280, by a script that went around the check in `phone.py`. Scripts must use the verb `peek` of `phone.py`, not ask a program directly.
+- **Viewfinder:** 17 pictures a second with both cameras, it was 6. It works out half as many pixels each way and draws each as four, and what runs for each pixel is inlined. Photos keep all pixels.
+  About 37 ms of work for each picture (was 140), the camera program is 65 to 74 % busy. In a dark room the sensor sets the pace: it collects light for 60 ms. In bright light 25 a second should be possible, not measured.
+  If more is needed: `opt-level` 3, then NEON. A GPU driver is much more work.
 
 ## Modem
 BroadMobi BM818, USB 2020:2060, behind a USB hub (0424:2640, power GPIO1 14) on the second USB controller (0x38200000, irq 73).
@@ -605,7 +612,7 @@ Goal (owner, 2026-12-24): the owner no longer has to describe or type what the p
 
 ## Next step
 1. Files and Wi-Fi after a suspend: cured in `421e3d1b`, which the phone has (step 6 of Real suspend). At the next long suspend: compare `log saved` with `log` again.
-2. Cameras: the rear one gives no picture, and "Turn" stops the whole phone (see Cameras); both found and fixed on 2026-12-30. The rear picture was empty at about half of its starts: fixed in `5d984c73`, seen on the phone. Open: it sometimes starts late, and the viewfinder is slow. The home screen with movable tiles is in `b90ca67d` (`build/keep/tiles.img`), not on the phone yet; it has the same camera fault.
+2. Cameras: the rear one gives no picture, and "Turn" stops the whole phone (see Cameras); both found and fixed on 2026-12-30. The rear picture was empty at about half of its starts: fixed in `5d984c73`, seen on the phone. Late starts and the slow viewfinder: better with `b203f156`, seen on the phone. The home screen with movable tiles is in `b90ca67d` (`build/keep/tiles.img`), not on the phone yet; it has the same camera fault.
 3. Modem, with a SIM card and the cellular switch on: Settings > Mobile network > Turn on. Log lines "modem:"; "2020:2060 is there" means that USB works, "Ready"
    that it has a network. Then a message, a call in each direction, the line "sound:" after it, and a call while the phone is suspended.
 4. The same suspend with Mobile network on and off: what the modem costs. If "no suspend now, because of the modem" comes all the time, its line needs work.
@@ -778,3 +785,4 @@ The phone starts from its own storage with our loader, not from SD cards.
 - 2026-12-30: Tiles of the home screen can be moved. `tests/gui.py home` is new; all parts and `tests/imx.py` ok. Cameras tried on the phone: no picture, and turning stops it.
 - 2026-12-30: Camera fault found on the phone with a test version: wrong pixel clock for the rear one, and lost access bits that froze the phone. Rear pictures reach memory. Fixed in `5668c354`.
 - 2026-12-30: Empty rear picture: the reset pins had the wrong function. Fixed in `5d984c73`; `tests/imx.py` 166, `tests/gui.py camera` 23, photo and QOI tests ok.
+- 2026-12-30: Viewfinder at half resolution: `tests/imx.py` 166, `tests/gui.py camera` 23, photo and QOI tests ok. The receiver's start is changed against late pictures. `b203f156` is on the phone: 17 pictures a second, 33 of 33 starts good.

@@ -248,8 +248,8 @@ impl Parts {
         writer.write(STATUS, writer.read(STATUS));
         writer.set(CONTROL1, DONE[0] | DONE[1] | LOST);
         writer.set(CONTROL3, MOVE);
-        writer.set(CONTROL18, RUN);
-        writer.set(CONTROL18, 1 << 4 | 1 << 5 | 1 << 9 | 2 << 18); // places change from the second picture on
+        // Places change from the second picture on. Linux says so only after RUN; together the first one came sooner.
+        writer.set(CONTROL18, RUN | 1 << 4 | 1 << 5 | 1 << 9 | 2 << 18);
     }
 
     fn refresh(&self) {
@@ -365,6 +365,9 @@ impl Camera {
         parts.writer.write(STATUS, status);
         if status & (LOST | BUS_ERROR | PLACE_ERROR) != 0 {
             running.lost += 1;
+            if running.lost <= 3 {
+                println!("camera: too late, {status:#x}");
+            }
             parts.writer.clear(CONTROL18, RUN);
             parts.refresh();
             parts.writer.set(CONTROL18, RUN);
